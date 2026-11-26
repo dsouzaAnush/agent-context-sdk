@@ -8,14 +8,6 @@ import agentic_context_foundry.adapter as adapter_mod
 from agentic_context_foundry.adapter import _SDK_INSTALL_HINT, _SDK_MODULE, _require_sdk
 
 
-class _Auth:
-    def get_token(self) -> tuple[str, str]:
-        return "token", "http://beacon.test"
-
-    def attach(self, _client: object) -> None:
-        return None
-
-
 def _block_import(monkeypatch: pytest.MonkeyPatch) -> None:
     real = adapter_mod.importlib.import_module
 
@@ -44,7 +36,7 @@ def test_require_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_constructor_warns_only_when_sdk_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
-        adapter = adapter_mod.FoundryAdapter(agent_id="bot", owner_id="user@x.com", auth=_Auth())
+        adapter = adapter_mod.FoundryAdapter(agent_id="bot")
 
     assert not [w for w in record if _SDK_INSTALL_HINT in str(w.message)]
     assert adapter.capabilities.working is True
@@ -52,24 +44,20 @@ def test_constructor_warns_only_when_sdk_missing(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(adapter_mod.importlib.util, "find_spec", lambda name: None)
     with pytest.warns(UserWarning) as record:
-        adapter_mod.FoundryAdapter(agent_id="bot", owner_id="user@x.com", auth=_Auth())
+        adapter_mod.FoundryAdapter(agent_id="bot")
 
     text = str(record[0].message)
     assert _SDK_MODULE in text
     assert _SDK_INSTALL_HINT in text
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"owner_id": "user@x.com"}, "credentials"),
-        ({"auth": _Auth()}, "requires owner_id"),
-    ],
-    ids=["credentials-missing", "owner-id-missing"],
-)
-def test_constructor_validation(
-    monkeypatch: pytest.MonkeyPatch, kwargs: dict, match: str,
-) -> None:
+def test_constructor_requires_agent_id(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adapter_mod.importlib.util, "find_spec", lambda name: object())
-    with pytest.raises(ValueError, match=match):
-        adapter_mod.FoundryAdapter(agent_id="bot", **kwargs)
+    with pytest.raises(ValueError, match="requires agent_id"):
+        adapter_mod.FoundryAdapter(agent_id="")
+
+
+def test_constructor_holds_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(adapter_mod.importlib.util, "find_spec", lambda name: object())
+    adapter = adapter_mod.FoundryAdapter(agent_id="bot")
+    assert adapter._users.live() == []

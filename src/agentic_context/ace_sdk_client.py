@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ._connections import check_owner_id
 from .ace_sdk_tool_specs import TOOL_SPECS
 from .auth import ContextAuth, UserContextAuth
 from .client import IngestionClient
@@ -274,16 +275,20 @@ class AgentContextClient:
             )
         self._agent_id = aid
 
-        owner = (
-            (owner_id or "").strip()
-            or getattr(self._auth, "user_id", None)
-            or getattr(self._auth, "default_owner_id", None)
-        )
+        # A ContextAuth / ApiKeyAuth acts for one end user, its xid: that is
+        # the owner, whatever owner_id= says. A UserContextAuth posts as the
+        # signed-in user: owner_id= may only repeat that id.
+        xid = getattr(self._auth, "xid", None)
+        user_id = getattr(self._auth, "user_id", None)
+        if isinstance(xid, str) and xid:
+            owner = xid
+        elif isinstance(user_id, str) and user_id:
+            check_owner_id(owner_id, user_id, type(self).__name__)
+            owner = user_id
+        else:
+            owner = (owner_id or "").strip()
         if not owner:
-            raise ValueError(
-                "auth did not resolve an owner_id / user_id "
-                "(pass owner_id= when using ContextAuth)"
-            )
+            raise ValueError("auth did not resolve an owner (xid / user_id); pass owner_id=")
         self._owner_id = owner
         self._owner_type = (
             (owner_type or "").strip()

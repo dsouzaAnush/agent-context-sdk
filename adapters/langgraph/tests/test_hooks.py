@@ -14,21 +14,20 @@ from typing import Annotated, TypedDict
 
 import pytest
 import respx
-from agentic_context import AsyncIngestionClient, AsyncSessionManager
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
 from agentic_context_langgraph import (
     ErrorEvent,
-    LangGraphAdapter,
     ToolEvent,
     TurnEvent,
 )
 
+from ._auth import AUTH
 from .conftest import (
-    BASE_URL,
     _build_graph,
     _build_graph_with_tool,
+    make_adapter,
     mock_beacon_endpoints,
 )
 
@@ -38,12 +37,6 @@ class _State(TypedDict):
     messages: Annotated[list, add_messages]
 
 
-def _make_async_mgr(client, *, session_id: str = "ses-1"):
-    return AsyncSessionManager(
-        client, agent_id="bot", owner_id="user-1", session_id=session_id
-    )
-
-
 @respx.mock
 async def test_session_and_turn_start_hooks_fire_once_per_stream_call(respx_mock):
     """on_session_start and on_turn_start are per-``stream()`` call (not
@@ -51,18 +44,11 @@ async def test_session_and_turn_start_hooks_fire_once_per_stream_call(respx_mock
     mock_beacon_endpoints(respx_mock)
     sessions_seen: list[str] = []
     starts: list[TurnEvent] = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client, session_id="ses-x"),
-            graph=_build_graph(responses=["t1", "t2"]),
-            on_session_start=sessions_seen.append,
-            on_turn_start=starts.append,
-        )
-        async for _ in adapter.stream({"messages": [("human", "first")]}, "ses-x"):
+    async with make_adapter(graph=_build_graph(responses=["t1", "t2"]), on_session_start=sessions_seen.append, on_turn_start=starts.append) as adapter:
+        async for _ in adapter.stream({"messages": [("human", "first")]}, "ses-x", auth=AUTH):
             pass
         assert sessions_seen == ["ses-x"]
-        async for _ in adapter.stream({"messages": [("human", "second")]}, "ses-x"):
+        async for _ in adapter.stream({"messages": [("human", "second")]}, "ses-x", auth=AUTH):
             pass
     assert sessions_seen == ["ses-x", "ses-x"]
     assert len(starts) == 2
@@ -75,15 +61,8 @@ async def test_on_tool_start_and_end_fire_with_event_payloads(respx_mock):
     mock_beacon_endpoints(respx_mock)
     starts: list[ToolEvent] = []
     ends: list[ToolEvent] = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client, session_id="ses-tool"),
-            graph=_build_graph_with_tool(tool_output="ok"),
-            on_tool_start=starts.append,
-            on_tool_end=ends.append,
-        )
-        async for _ in adapter.stream({"messages": [("human", "go")]}, "ses-tool"):
+    async with make_adapter(graph=_build_graph_with_tool(tool_output="ok"), on_tool_start=starts.append, on_tool_end=ends.append) as adapter:
+        async for _ in adapter.stream({"messages": [("human", "go")]}, "ses-tool", auth=AUTH):
             pass
 
     assert len(starts) == 1
@@ -112,15 +91,9 @@ async def test_on_error_phase_stream_when_node_raises(respx_mock):
     graph = builder.compile()
 
     errors: list[ErrorEvent] = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client, session_id="ses-err"),
-            graph=graph,
-            on_error=errors.append,
-        )
+    async with make_adapter(graph=graph, on_error=errors.append) as adapter:
         with pytest.raises(Exception):  # noqa: B017
-            async for _ in adapter.stream({"messages": [("human", "go")]}, "ses-err"):
+            async for _ in adapter.stream({"messages": [("human", "go")]}, "ses-err", auth=AUTH):
                 pass
 
     assert any(e.phase == "stream" for e in errors)
@@ -133,15 +106,9 @@ async def test_hook_that_raises_does_not_abort_stream(respx_mock):
     def bad_hook(_session_id: str) -> None:
         raise RuntimeError("hook boom")
 
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client),
-            graph=_build_graph(),
-            on_session_start=bad_hook,
-        )
+    async with make_adapter(graph=_build_graph(), on_session_start=bad_hook) as adapter:
         records = []
-        async for r in adapter.stream({"messages": [("human", "hi")]}, "ses-1"):
+        async for r in adapter.stream({"messages": [("human", "hi")]}, "ses-1", auth=AUTH):
             records.append(r)
     # Stream completed normally despite the bad hook.
     assert any(r.event_type == "agent_response" for r in records)
@@ -151,14 +118,8 @@ async def test_hook_that_raises_does_not_abort_stream(respx_mock):
 async def test_close_fires_on_session_end_hook(respx_mock):
     mock_beacon_endpoints(respx_mock)
     ended: list[str] = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client),
-            graph=_build_graph(),
-            on_session_end=ended.append,
-        )
-        async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1"):
+    async with make_adapter(graph=_build_graph(), on_session_end=ended.append) as adapter:
+        async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1", auth=AUTH):
             pass
         await adapter.close()
     assert ended == ["ses-1"]

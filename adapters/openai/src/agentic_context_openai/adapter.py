@@ -32,19 +32,23 @@ Two normalization inputs — both route through the same ``RecordTransformer``:
        result = await Runner.run(agent, "What's the weather?")
        records = adapter.snapshot(session_id, items=result.to_input_list())
 
-Usage (credentials — recommended; SDK manages token exchange + refresh)::
+Usage — the adapter holds no credentials; every Beacon call takes the end
+user's auth::
 
-    adapter = OpenAIAdapter(
-        agent_id="my-agent",
-        owner_id="user@corp.com",
-        private_key=Path("server.key").read_text(),
-        consumer_key="3MVG...",
-        subject="user@org.com",
-        login_url="login.salesforce.com",
-    )
-    await adapter.push(session_id, messages=my_messages)
-    # … end of session …
+    adapter = OpenAIAdapter(agent_id="my-agent")
+    auth = ContextAuth(private_key=..., consumer_key=..., subject=...,
+                       login_url=..., aid="my-agent", xid=end_user_id)
+    await adapter.push(session_id, messages=my_messages, auth=auth)
+    # … when the app is done with that user …
+    await adapter.release(auth)
+    # … at shutdown …
     await adapter.close()
+
+One adapter serves every user. ``auth=`` is a ``ContextAuth`` / ``ApiKeyAuth``
+for one end user (owner = ``xid``) or a signed-in user's ``UserContextAuth``
+(owner = ``auth.user_id``). Each auth gets its own connection, opened on first
+use and kept until :meth:`OpenAIAdapter.release`; ContextAuths with the same
+service-account credentials share the JWT login.
 """
 from __future__ import annotations
 
@@ -54,26 +58,32 @@ import json
 import logging
 import os
 import warnings
+from dataclasses import dataclass, field
 from typing import Any
 
 from agentic_context import (
     CONTEXT_PACK_INSTRUCTION,
     CONTEXT_PACK_LIST_MARKER,
     CONTEXT_PACK_TIMEOUT_S,
-    ApiKeyAuth,
-    AsyncIngestionClient,
     AsyncSessionManager,
     Capabilities,
-    ContextAuth,
-    IngestionClient,
     Record,
     SessionManager,
+    UserContextAuth,
+)
+from agentic_context._connections import (
+    AdapterConnections,
+    Connection,
+    PerCallAuth,
+    check_live,
+    check_owner_id,
+    check_session_owner,
+    known_owner,
+    require_auth,
 )
 from agentic_context.retrieval import (
     CONTEXT_PACK_VERSION_GUIDANCE,
-    AsyncRetrievalClient,
     SessionPrompt,
-    RetrievalClient,
     context_pack_params,
     patch_pack_version_in_catalog,
     version_mismatch_entry,
@@ -111,38 +121,60 @@ _AGENT_PARTICIPANT_VARIABLE = {
     "AiAgentTemplateApiName": "default",
 }
 
+_NAME = "OpenAIAdapter"
+
+
+@dataclass
+class _PackCatalog:
+    """The adapter's context-pack catalog state: one per agent, shared by
+    every user of the adapter.
+
+    ``allowed_ids`` is authoritative for the ``get_context_pack`` tool;
+    ``block`` is the ``[Available context packs]\\n<json>`` text the LLM sees.
+    Both are written together, only by :meth:`OpenAIAdapter._publish_catalog`,
+    so the LLM never sees an id the tool would reject and vice versa.
+    ``versions`` maps pack id -> catalog version (ints only) so the pack tool
+    can fill in an omitted ``context_pack_version``. ``prompt`` pins the
+    server-published context-pack instruction per session. The fetch runs on
+    the calling user's connection; the result serves every user.
+    """
+
+    allowed_ids: set[str] = field(default_factory=set)
+    block: str = ""
+    versions: dict[str, int] = field(default_factory=dict)
+    prompt: SessionPrompt = field(
+        default_factory=lambda: SessionPrompt(CONTEXT_PACK_INSTRUCTION),
+    )
+
 
 class OpenAIAdapter:
-    """OpenAI adapter — one instance per agent, manages N sessions.
+    """OpenAI adapter — one instance per process, serving N users and sessions.
 
-    Internally caches a SessionManager per session_id. Lifecycle (create
-    conversation + session + participants) is lazy — triggered on first
-    ingestion.
+    Internally caches a SessionManager per (session, owner, connection).
+    Lifecycle (create conversation + session + participants) is lazy —
+    triggered on first ingestion.
+
+    The adapter holds no credentials. Every Beacon-facing method takes
+    ``auth=`` (required) for the end user the call is for, and runs on that
+    auth's own connection:
+
+    - ``ContextAuth(..., aid=, xid=)`` / ``ApiKeyAuth(api_key, aid=, xid=)``:
+      owner = ``xid``; an ``owner_id=`` passed too is ignored.
+    - A signed-in user's ``UserContextAuth``: owner = ``auth.user_id``; an
+      ``owner_id=`` passed too must match.
+
+    The owner scopes both reads (recall) and writes (user_message
+    participant_id). Connections share one cookie-free HTTP pool and stay
+    open until the app calls :meth:`release` with the auth (when it is done
+    with that user — not per conversation); :meth:`close` closes them all.
 
     Args:
         agent_id: Beacon registered agent ID.
-        owner_id: REQUIRED. Default owner ID bound to this adapter. In a
-            multi-user app, pass the real end-user owner per call via
-            ``push(... owner_id=...)`` or ``ingest(... owner_id=...)`` — the
-            per-call owner scopes BOTH reads (recall) and writes (user_message
-            participant_id). A ``session_id`` is pinned to the first owner it
-            is seen with; a later call with a different owner for the same
-            session is rejected.
-        auth: Shared ``ContextAuth`` instance. Recommended when the same
-            credentials back multiple adapters (OpenAI + Claude + ADK + LangGraph).
-            Takes precedence over inline credential kwargs.
-        private_key / consumer_key / subject / login_url: Inline connected-app
-            credentials. If all four are supplied (and ``auth`` is None), the
-            adapter builds a ``ContextAuth`` internally.
-        secrets_api_key: API-key path — the SDK downloads the full connected-app
-            credential set from the secrets server on first token fetch.
-        secrets_url: Base URL of the secrets server. Falls back to the
-            ``AGENTIC_CONTEXT_SECRET_SERVER_URL`` env var when empty.
         dataspace: Beacon dataspace name. Resolves from the ``CDP_DATASPACE``
             env var, then to ``"default"`` when unset.
-        owner_type: Override the Beacon owner type. Defaults to the auth
-            class's advertised value (``"individual"`` for service-account auth,
-            ``"employee"`` for interactive user auth).
+        owner_type: Override the Beacon owner type. Defaults to each auth
+            class's advertised value (``"individual"`` for ``ContextAuth`` /
+            ``ApiKeyAuth``, ``"employee"`` for ``UserContextAuth``).
         use_async: Use async clients. Default True. The Agents SDK tool loop
             is async-native, so sync mode is only for the pure ingestion path.
         context_mode: ``"auto"`` seeds Beacon context at conversation-open
@@ -161,14 +193,6 @@ class OpenAIAdapter:
         self,
         agent_id: str,
         *,
-        owner_id: str | None = None,
-        auth: ContextAuth | None = None,
-        private_key: str = "",
-        consumer_key: str = "",
-        subject: str = "",
-        login_url: str = "",
-        secrets_api_key: str = "",
-        secrets_url: str = "",
         dataspace: str | None = None,
         owner_type: str | None = None,
         use_async: bool = True,
@@ -176,13 +200,6 @@ class OpenAIAdapter:
         agent_participant_variable: dict[str, Any] | None = None,
     ) -> None:
         self.agent_id = agent_id
-        if not owner_id:
-            raise ValueError(
-                "OpenAIAdapter requires owner_id. Pass the end-user id (or a "
-                "stable service-account id for single-tenant deployments). "
-                "There is no default — a shared adapter must not attribute "
-                "transcripts to a placeholder owner."
-            )
         # Soft nudge — the Agents SDK is only needed by the recall tool, so
         # construction stays non-fatal when it is missing. find_spec never
         # imports the module, so it is cheap and side-effect-free.
@@ -195,11 +212,9 @@ class OpenAIAdapter:
                 "works without it.",
                 stacklevel=2,
             )
-        self._owner_id = owner_id
         self._use_async = use_async
         dataspace = dataspace or os.environ.get("CDP_DATASPACE") or "default"
         self._dataspace = dataspace
-        self._owner_type_override = owner_type
         self._context_mode = _normalize_context_mode(context_mode)
         # Two independent one-shot gates; must NOT share a set — ``push()``
         # and ``instructions_provider`` have different lifecycle semantics
@@ -209,53 +224,23 @@ class OpenAIAdapter:
         self._catalog_fetched_sessions: set[str] = set()
         # run_hooks turns with captured records not yet posted; close() flushes.
         self._unflushed_hooks: set[Any] = set()
-        # Cache of the payload returned by the auto-seed ``get_context`` call so
-        # the recall tool can serve it without a second Beacon round-trip. Keyed
-        # by session_id; populated only when the seed succeeded.
-        self._seeded_contexts: dict[str, dict[str, Any]] = {}
+        # The payload the auto-seed ``get_context`` read, so the turn's first
+        # recall-tool call skips a second Beacon round-trip. Keyed by
+        # (session_id, connection key): only the auth that read it is served,
+        # once (the tool pops it, so later recalls read live), and it is
+        # dropped when that connection is released or closed.
+        self._seeded_contexts: dict[tuple[str, str], dict[str, Any]] = {}
         # Pack ids the integrator declared via ``make_get_context_pack_tool`` /
-        # ``default_tools(valid_pack_ids=…)``. Shared source of truth for the
-        # instructions-provider catalog block AND the pack-tool allow set, so
-        # a server-catalog miss degrades to a block that lists exactly what
-        # the tool will accept. Populated when the tool is constructed.
+        # ``default_tools(valid_pack_ids=…)``: agent configuration, the same
+        # for every user. The catalog degrades to exactly these ids when it
+        # has no server catalog, so the block lists what the tool accepts.
         self._pinned_valid_pack_ids: list[str] = []
-        # Server-side context_pack_instruction prompt, fetched on
-        # a session's first ``instructions_provider`` turn and pinned for the
-        # rest of that session.
-        self._context_pack_prompt = SessionPrompt(CONTEXT_PACK_INSTRUCTION)
-
-        # Resolve auth exactly like the other adapters: shared instance >
-        # inline credentials > secrets API key. No static token path — token
-        # exchange and 401-retry must be handled by the SDK.
-        if auth is not None:
-            self._auth: ContextAuth | ApiKeyAuth = auth
-        elif private_key and consumer_key and subject and login_url:
-            self._auth = ContextAuth(
-                private_key=private_key,
-                consumer_key=consumer_key,
-                subject=subject,
-                login_url=login_url,
-            )
-        elif secrets_api_key:
-            self._auth = ApiKeyAuth(
-                secrets_api_key, secret_server_url=secrets_url or None
-            )
-        else:
-            raise ValueError(
-                "OpenAIAdapter requires credentials. Pass auth=ContextAuth(...), "
-                "inline private_key+consumer_key+subject+login_url, or "
-                "secrets_api_key= to fetch them from the secrets server."
-            )
-
-        self._owner_type = (
-            self._owner_type_override
-            if self._owner_type_override is not None
-            else getattr(self._auth, "default_owner_type", "individual")
-        )
-
-        # JWT → CDP exchange here; base_url is discovered from the exchange.
-        api_key, base_url = self._auth.get_token()
-        self._base_url = base_url
+        # Context-pack catalog + server instruction prompt: per agent, shared
+        # by every user of this adapter.
+        self._catalog = _PackCatalog()
+        # One session serves one owner: the owner each session was first used
+        # for. A different owner on that session raises ``ValueError``.
+        self._session_owners: dict[str, str] = {}
 
         # Beacon AiAgentParticipant label. If the caller didn't full-override,
         # splice the agent_id into the SDK default so analytics show this
@@ -268,85 +253,216 @@ class OpenAIAdapter:
         else:
             self._agent_participant_variable = dict(agent_participant_variable)
 
-        self._transformer = RecordTransformer(agent_id, owner_id)
-        self._sessions: dict[str, Any] = {}
-        # Catalog state. ``_allowed_pack_ids`` is authoritative for the
-        # ``get_context_pack`` tool; ``_allowed_context_pack_list`` is the
-        # ``[Available context packs]\n<json>`` block the LLM sees. Both are
-        # written together, and only via ``_publish_catalog`` — so the LLM
-        # never sees an id the tool would reject, and the tool never accepts
-        # an id the LLM wasn't told about. Writers: eager seed from
-        # ``make_get_context_pack_tool`` (adapter construction time) and
-        # ``_provider`` on each session's first turn.
-        self._allowed_pack_ids: set[str] = set()
-        self._allowed_context_pack_list: str = ""
-        # Cached pack-id -> catalog version. Populated from the fetched catalog
-        # (ints only, never nulls or bools) so the get_context_pack handler can
-        # fill it in for the model when the model omits context_pack_version
-        # (enforcing the MUST declared in CONTEXT_PACK_VERSION_GUIDANCE at the
-        # SDK boundary). Patched on status=version_expired so subsequent calls
-        # pin to the new revision without a catalog refresh.
-        self._pack_versions: dict[str, int] = {}
+        # The owner is passed per call (transform(owner_id=...)).
+        self._transformer = RecordTransformer(agent_id, "")
+        # Session managers keyed by (session_id, owner, connection key), so a
+        # user's managers close with that user's connection.
+        self._managers: dict[tuple[str, str, str], Any] = {}
+        # Each owner's most recently written session (owner -> session_id):
+        # where a call without session_id goes. Never another owner's session.
+        self._last_sessions: dict[str, str] = {}
 
-        if use_async:
-            self._ingestion_client = AsyncIngestionClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace, auth=self._auth,
-            )
-            self._retrieval_client = AsyncRetrievalClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace, auth=self._auth,
-            )
-        else:
-            self._ingestion_client = IngestionClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace, auth=self._auth,
-            )
-            self._retrieval_client = RetrievalClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace, auth=self._auth,
-            )
-
-        self._auth.attach(self._ingestion_client)
-        self._auth.attach(self._retrieval_client)
-
-    # ─── Session Management (internal) ────────────────────────────
-
-    def _get_or_create_manager(
-        self, session_id: str, owner_id: str | None = None,
-    ) -> Any:
-        """Get or create a SessionManager for ``session_id`` (cached).
-
-        A ``session_id`` is bound to one owner for the lifetime of this
-        adapter. If a caller passes an explicit ``owner_id`` that disagrees
-        with the cached binding, refuse the call — reusing a conversation id
-        across owners would attribute one user's transcript to another.
-        """
-        if session_id in self._sessions:
-            manager = self._sessions[session_id]
-            cached_owner = getattr(manager, "_owner_id", None)
-            if owner_id and cached_owner and owner_id != cached_owner:
-                raise ValueError(
-                    f"session_id {session_id!r} is already bound to owner "
-                    f"{cached_owner!r}; refusing to serve owner {owner_id!r}. "
-                    "Session ids must not be reused across owners."
-                )
-            return manager
-
-        resolved_owner = owner_id or self._owner_id
-        manager_kwargs = dict(
-            agent_id=self.agent_id,
-            owner_id=resolved_owner,
-            owner_type=self._owner_type,
-            session_id=session_id,
-            retrieval_client=self._retrieval_client,
-            agent_participant_variable=self._agent_participant_variable,
+        # One connection per per-call auth, opened on first use (the token
+        # exchange discovers base_url).
+        self._conns = AdapterConnections(
+            _NAME,
+            use_async=use_async,
+            dataspace=dataspace,
+            owner_type=owner_type,
+            on_close=self._close_connection_managers,
+            last_session=self._last_sessions.get,
         )
+        self._users = self._conns.users
 
+    # ─── Connections (internal) ───────────────────────────────────
+
+    def _forget_session(self, session_id: str) -> Any:
+        """Forget ``session_id``'s per-session state and close its managers.
+
+        Clears the maps now, so a later turn on the session starts fresh (one
+        new seed and catalog fetch); returns the close as a coroutine in async
+        mode.
+        """
+        self._fast_context_seeded.discard(session_id)
+        self._catalog_fetched_sessions.discard(session_id)
+        for key in [k for k in self._seeded_contexts if k[0] == session_id]:
+            del self._seeded_contexts[key]
+        self._session_owners.pop(session_id, None)
+        self._catalog.prompt.forget(session_id)
+        return self._pop_and_close(lambda k: k[0] == session_id)
+
+    def _close_connection_managers(self, conn: Connection) -> Any:
+        """on_close: close the session managers built on ``conn``.
+
+        Marks ``conn`` closed first, so no call builds a new manager on it
+        while these close, and drops the seed payloads it read.
+        """
+        conn.closed = True
+        for key in [k for k in self._seeded_contexts if k[1] == conn.key]:
+            del self._seeded_contexts[key]
+        return self._pop_and_close(lambda k: k[2] == conn.key)
+
+    def _pop_and_close(self, match: Any) -> Any:
+        managers = [self._managers.pop(k) for k in [k for k in self._managers if match(k)]]
         if self._use_async:
-            manager = AsyncSessionManager(self._ingestion_client, **manager_kwargs)
-        else:
-            manager = SessionManager(self._ingestion_client, **manager_kwargs)
+            return self._close_managers(managers)
+        self._close_managers_sync(managers)
+        return None
 
-        self._sessions[session_id] = manager
-        logger.debug("[OpenAI] created session manager for %s", session_id[:8])
+    async def _close_managers(self, managers: list[Any]) -> None:
+        for mgr in managers:
+            try:
+                await mgr.close()
+            except Exception as e:
+                logger.warning("[OpenAI] error closing session manager: %s", e)
+
+    @staticmethod
+    def _close_managers_sync(managers: list[Any]) -> None:
+        for mgr in managers:
+            try:
+                mgr.close()
+            except Exception as e:
+                logger.warning("[OpenAI] error closing session manager: %s", e)
+
+    def _check_open(self) -> None:
+        self._conns.check_open()
+
+    def _gone(self, auth: Any) -> bool:
+        """True if ``auth`` was released or the adapter closed (no network)."""
+        try:
+            self._users.check_usable(auth)
+        except RuntimeError:
+            return True
+        return False
+
+    def _check_session(self, session_id: str, owner: str) -> None:
+        """Raise ``ValueError`` if ``session_id`` already belongs to another owner."""
+        check_session_owner(session_id, self._session_owners.get(session_id), owner, _NAME)
+
+    def _claim(self, session_id: str, owner: str) -> None:
+        """Record ``owner`` as ``session_id``'s owner (see :meth:`_check_session`)."""
+        self._check_session(session_id, owner)
+        self._session_owners[session_id] = owner
+
+    def _require_session(self, session_id: str | None, owner: str) -> str:
+        if session_id is None:
+            raise ValueError(
+                f"{_NAME}: no session_id given and this owner has no session "
+                "yet; pass session_id="
+            )
+        return session_id
+
+    def _known_owner(self, auth: PerCallAuth, owner_id: str | None) -> str | None:
+        """``auth``'s owner when known without a token exchange, else ``None``.
+
+        ``xid`` for a ``ContextAuth`` / ``ApiKeyAuth`` (``owner_id`` ignored);
+        a signed-in user's id once their token was exchanged. Never runs the
+        exchange (so it can't block an event loop). A released ``auth`` raises
+        ``RuntimeError``; an ``owner_id`` that differs from a known user id
+        raises ``ValueError`` (an unknown one is checked when the call
+        resolves).
+        """
+        self._users.check_usable(auth)
+        owner = known_owner(auth)
+        if owner is not None and isinstance(auth, UserContextAuth):
+            check_owner_id(owner_id, owner, _NAME)
+        return owner
+
+    async def _resolve(
+        self, session_id: str | None, owner_id: str | None, auth: Any,
+        *, fallback: bool = True,
+    ) -> tuple[str | None, str, Connection]:
+        """``(session_id, owner, connection)`` for one call.
+
+        Without ``session_id`` (and ``fallback``) the owner's most recently
+        written session is used, never another owner's; ``None`` if it has
+        none. A session that belongs to another owner raises ``ValueError``.
+        See :meth:`AdapterConnections.resolve` for the auth rules.
+        """
+        sid, owner, conn = await self._conns.resolve(
+            session_id, owner_id, auth, last_session=fallback,
+        )
+        if sid is not None:
+            self._check_session(sid, owner)
+        return sid, owner, conn
+
+    def _mgr_for(
+        self, session_id: str, owner: str, conn: Connection, *, keep: bool = True,
+    ) -> Any:
+        """Get or create the SessionManager for (session, owner, connection).
+
+        ``keep=False`` (reads) returns the kept manager if a write made one,
+        else a throwaway, so a read alone leaves nothing behind.
+        """
+        check_live(conn, _NAME)
+        key = (session_id, owner, conn.key)
+        manager = self._managers.get(key)
+        if manager is None:
+            manager_kwargs = dict(
+                agent_id=self.agent_id,
+                owner_id=owner,
+                owner_type=conn.owner_type,
+                session_id=session_id,
+                retrieval_client=conn.retrieval,
+                agent_participant_variable=self._agent_participant_variable,
+            )
+            if self._use_async:
+                manager = AsyncSessionManager(conn.ingest, **manager_kwargs)
+            else:
+                manager = SessionManager(conn.ingest, **manager_kwargs)
+            if not keep:
+                return manager
+            self._claim(session_id, owner)
+            self._managers[key] = manager
+            logger.debug("[OpenAI] created session manager for %s", session_id[:8])
+        if keep:
+            self._last_sessions.pop(owner, None)  # re-insert: newest last
+            self._last_sessions[owner] = session_id
         return manager
+
+    async def release(self, auth: PerCallAuth) -> None:
+        """Close one end user's connection (e.g. on sign-out, or when the app
+        is done with that user).
+
+        Posts the auth's unflushed ``run_hooks`` turns, then closes its
+        session managers and connection. The context-pack catalog is per
+        agent and is kept. Unknown auths and
+        repeat calls are no-ops. Release is final for this ``auth``:
+        building a hook, provider or tool with it, or a direct call, raises
+        ``RuntimeError``; hooks, providers and tools already built stop
+        quietly (a warning; records are dropped, tools answer ``not_ready``,
+        the provider returns ``base``). The user's next visit needs a new
+        auth. Sessions stay this owner's.
+        """
+        for hooks in list(self._unflushed_hooks):
+            if hooks._auth is auth:
+                await hooks.flush()
+        await self._conns.release(auth)
+        for hooks in list(self._unflushed_hooks):
+            if hooks._auth is auth:  # buffered while the flush awaited
+                hooks._drop(RuntimeError("the auth was released"))
+
+    async def end_session(self, session_id: str) -> None:
+        """Forget ``session_id`` once its conversation is over.
+
+        Posts the session's unflushed ``run_hooks`` turns, then closes its
+        session managers and drops its per-session state (owner, seed,
+        catalog gate and prompt pin). Local cleanup only — no Beacon call; the
+        conversation stays retrievable, and a later call on the same
+        ``session_id`` starts it again. Call it from long-running servers so
+        per-session state doesn't accumulate. Unknown sessions are a no-op.
+        Leaves the auths open: the app releases an auth (:meth:`release`)
+        when that user is done.
+        """
+        for hooks in list(self._unflushed_hooks):
+            if hooks._session_id == session_id:
+                await hooks.flush()
+        for owner, sid in list(self._last_sessions.items()):
+            if sid == session_id:
+                del self._last_sessions[owner]
+        pending = self._forget_session(session_id)
+        if pending is not None:
+            await pending
 
     # ─── Public API: ContextSource contract ───────────────────────
 
@@ -366,8 +482,7 @@ class OpenAIAdapter:
         same transformer, so a mix is also fine — the transformer sniffs each
         entry.
 
-        ``owner_id`` is stamped as ``participant_id`` on user_message records
-        (fallback: the adapter's default owner). ``interaction_id`` groups
+        ``owner_id`` is stamped as ``participant_id`` on user_message records. ``interaction_id`` groups
         every emitted record under one Beacon turn (see
         :meth:`push` for the streaming callers that mint it).
         """
@@ -380,13 +495,21 @@ class OpenAIAdapter:
     # ─── Public API: Lifecycle ────────────────────────────────────
 
     async def start_session(
-        self, session_id: str, *, owner_id: str | None = None, title: str = "",
+        self,
+        session_id: str | None = None,
+        *,
+        owner_id: str | None = None,
+        title: str = "",
+        auth: PerCallAuth | None = None,
     ) -> dict[str, str]:
         """Optional — eagerly create session in Beacon.
 
         409 (already exists) is treated as success — returning users just work.
+        Session fallback and ``auth=`` work as in :meth:`push`.
         """
-        manager = self._get_or_create_manager(session_id, owner_id)
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
+        session_id = self._require_session(sid, owner)
+        manager = self._mgr_for(session_id, owner, conn)
         if self._use_async:
             return await manager.create_session(session_id, title=title)
         return manager.create_session(session_id, title=title)
@@ -395,12 +518,13 @@ class OpenAIAdapter:
 
     async def push(
         self,
-        session_id: str,
+        session_id: str | None = None,
         *,
         messages: list[dict] | None = None,
         items: list[dict] | None = None,
         owner_id: str | None = None,
         interaction_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> None:
         """Push a conversation (full or incremental slice) to Beacon.
 
@@ -421,21 +545,29 @@ class OpenAIAdapter:
         seeds Beacon fast context in the background (best-effort). This is a
         no-op under ``context_mode="manual"`` and on later pushes for the
         same session.
+
+        ``auth`` (required) picks the owner and connection: ``xid`` for a
+        ``ContextAuth`` / ``ApiKeyAuth`` (``owner_id`` ignored), the signed-in
+        user for a ``UserContextAuth`` (``owner_id``, if given, must match).
+        Without ``session_id`` the push goes to that owner's most recently
+        written session (never another owner's); ``ValueError`` if it has
+        none. One session serves one owner: a session first used for another
+        owner raises ``ValueError``.
         """
         if not messages and not items:
             return
-        manager = self._get_or_create_manager(session_id, owner_id)
-        resolved_owner = (
-            getattr(manager, "_owner_id", None) or owner_id or self._owner_id
-        )
-        await self._maybe_seed_fast_context(session_id, resolved_owner)
-
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
+        session_id = self._require_session(sid, owner)
         records = self.snapshot(
             session_id, messages=messages, items=items,
-            owner_id=resolved_owner, interaction_id=interaction_id,
+            owner_id=owner, interaction_id=interaction_id,
         )
-        if not records:
+        # The write's manager first, so the seed's read runs on it.
+        manager = self._mgr_for(session_id, owner, conn) if records else None
+        await self._maybe_seed_fast_context(session_id, owner, auth)
+        if manager is None:
             return
+        check_live(conn, _NAME)  # released or closed while the seed ran
         if self._use_async:
             await manager.ingest(records)
         else:
@@ -443,15 +575,23 @@ class OpenAIAdapter:
 
     async def ingest(
         self,
-        session_id: str,
+        session_id: str | None,
         records: list[Record],
         *,
         owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> None:
-        """Ingest pre-built Records directly — bypass the transformer."""
+        """Ingest pre-built Records directly — bypass the transformer.
+
+        Records are posted as given (build them with :meth:`snapshot`
+        ``owner_id=`` = the owner, so user messages are the owner's).
+        Session fallback and ``auth=`` work as in :meth:`push`.
+        """
         if not records:
             return
-        manager = self._get_or_create_manager(session_id, owner_id)
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
+        session_id = self._require_session(sid, owner)
+        manager = self._mgr_for(session_id, owner, conn)
         if self._use_async:
             await manager.ingest(records)
         else:
@@ -460,45 +600,69 @@ class OpenAIAdapter:
     # ─── Public API: Retrieval ────────────────────────────────────
 
     async def get_context(
-        self, session_id: str | None = None, *, owner_id: str | None = None,
+        self,
+        session_id: str | None = None,
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> dict[str, Any] | None:
         """Fast context read for ``session_id``.
 
-        Best-effort — returns None on error. ``owner_id`` only matters for a
-        cold session (one this adapter has not seen before).
+        ``auth`` (required) picks the owner as in :meth:`push`. Without
+        ``session_id`` that owner's most recently written session is used —
+        never another owner's; ``None`` if it has none. A read keeps no
+        session state. Beacon errors are best-effort (``None``); a missing
+        ``auth=``, an ``owner_id=`` that isn't the signed-in user's, or a
+        session that belongs to another owner raise ``ValueError``, a
+        released auth or closed adapter ``RuntimeError``.
         """
-        sid = session_id or self._last_session_id
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
         if not sid:
             return None
-        manager = self._get_or_create_manager(sid, owner_id)
+        manager = self._mgr_for(sid, owner, conn, keep=False)
         if self._use_async:
             return await manager.get_context()
         return manager.get_context()
 
     async def get_session(
-        self, session_id: str | None = None, *, owner_id: str | None = None,
+        self,
+        session_id: str | None = None,
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> dict[str, Any] | None:
-        """Fetch full session data (messages, metadata) for ``session_id``."""
-        sid = session_id or self._last_session_id
+        """Fetch full session data (messages, metadata) for ``session_id``.
+
+        Session fallback, ``auth=`` and errors work as in :meth:`get_context`.
+        """
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
         if not sid:
             return None
-        manager = self._get_or_create_manager(sid, owner_id)
+        manager = self._mgr_for(sid, owner, conn, keep=False)
         if self._use_async:
             return await manager.get_session()
         return manager.get_session()
 
     async def list_sessions(
-        self, owner_id: str | None = None,
+        self,
+        owner_id: str | None = None,
+        *,
+        auth: PerCallAuth | None = None,
     ) -> list[dict[str, Any]]:
-        """List conversations for an owner. Best-effort — returns [] on error."""
-        resolved_owner = owner_id or self._owner_id
+        """List conversations for an owner. Best-effort — returns [] on error.
+
+        ``auth`` (required) picks the owner as in :meth:`push`. Connection
+        and owner errors (no ``auth=``, an ``owner_id=`` that isn't the
+        signed-in user's, a released auth, closed) still raise.
+        """
+        _, resolved_owner, conn = await self._resolve(None, owner_id, auth, fallback=False)
         try:
             if self._use_async:
-                return await self._retrieval_client.list_conversations(
-                    resolved_owner, self.agent_id, owner_type=self._owner_type,
+                return await conn.retrieval.list_conversations(
+                    resolved_owner, self.agent_id, owner_type=conn.owner_type,
                 )
-            return self._retrieval_client.list_conversations(
-                resolved_owner, self.agent_id, owner_type=self._owner_type,
+            return conn.retrieval.list_conversations(
+                resolved_owner, self.agent_id, owner_type=conn.owner_type,
             )
         except Exception as e:
             logger.warning(
@@ -527,7 +691,9 @@ class OpenAIAdapter:
 
     # ─── Public API: Server-side context_pack_instruction ─────────
 
-    async def get_context_pack_instruction(self, session_id: str) -> str:
+    async def get_context_pack_instruction(
+        self, session_id: str, *, auth: PerCallAuth | None = None,
+    ) -> str:
         """Return the context-pack instruction pinned for ``session_id``.
 
         :meth:`instructions_provider` already adds this to the agent's
@@ -537,8 +703,17 @@ class OpenAIAdapter:
         (``GET /api/v1/agentic/prompts/system/context_pack_instruction``);
         a miss or failure pins the bundled
         :data:`agentic_context.CONTEXT_PACK_INSTRUCTION` for that session.
+
+        Fetches through ``auth``'s connection and pins per session. With no
+        ``auth=`` it returns the bundled text without pinning. A released
+        auth raises ``RuntimeError``; a session that belongs to another owner
+        ``ValueError``.
         """
-        return await self._context_pack_prompt.get(session_id, self._retrieval_client)
+        if auth is None:
+            self._check_open()
+            return CONTEXT_PACK_INSTRUCTION
+        _, _, conn = await self._resolve(session_id, None, auth, fallback=False)
+        return await self._catalog.prompt.get(session_id, conn.retrieval)
 
     def _should_inject_fast_context(self, session_id: str, *, is_open: bool) -> bool:
         """Mirror the cadence rule used by the other adapters."""
@@ -607,17 +782,17 @@ class OpenAIAdapter:
         source_map: dict[str, dict],
         pack_versions: dict[str, int] | None = None,
     ) -> None:
-        """Single write-point for the catalog block + the allow set.
+        """Single write-point for the catalog block + allow set.
 
         Everything the pack tool accepts is listed in the block, and vice
         versa — so the LLM never sees an id the tool would reject, and the
-        tool never accepts an id the LLM wasn't told about.
+        tool never accepts an id the LLM wasn't told about. The catalog is
+        per agent: one fetch serves every user of this adapter.
         """
-        self._allowed_pack_ids = set(source_map)
-        self._allowed_context_pack_list = (
-            f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(source_map)}"
-        )
-        self._pack_versions = dict(pack_versions or {})
+        catalog = self._catalog
+        catalog.allowed_ids = set(source_map)
+        catalog.block = f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(source_map)}"
+        catalog.versions = dict(pack_versions or {})
 
     # ─── Public API: dynamic instructions (pack-list injection) ────
 
@@ -626,21 +801,23 @@ class OpenAIAdapter:
         base: str,
         session_id: str,
         owner_id: str | None = None,
+        *,
+        auth: PerCallAuth | None = None,
     ):
         """Return an OpenAI Agents SDK ``instructions`` callable.
 
         The Agents SDK re-invokes the returned coroutine on every turn.
         On the first invocation per ``session_id`` it fetches the agent's
-        authorized context-pack catalog from Beacon and caches two things
-        on the adapter:
+        authorized context-pack catalog from Beacon on the user's connection
+        and caches it on the adapter (the catalog is per agent, shared by
+        every user):
 
-          - ``_allowed_pack_ids`` — the id set the ``get_context_pack``
-            tool validates against (server catalog wins over the pinned
-            ``valid_pack_ids`` fallback).
-          - ``_allowed_context_pack_list`` — the formatted
-            ``[Available context packs]\\n<json>`` block appended to
-            ``base`` on every turn so the LLM sees which pack ids exist
-            and which data needs each covers.
+          - the id set the ``get_context_pack`` tool validates
+            against (server catalog wins over the pinned ``valid_pack_ids``
+            fallback).
+          - the formatted ``[Available context packs]\\n<json>`` block
+            appended to ``base`` on every turn so the LLM sees which pack
+            ids exist and which data needs each covers.
 
         Every turn also gets the context-pack instruction (server-published,
         pinned per session — see :meth:`get_context_pack_instruction`),
@@ -650,10 +827,9 @@ class OpenAIAdapter:
 
         Mirrors the Claude adapter's ``UserPromptSubmit`` injection — one
         pack-list fetch per session, cached for all subsequent turns of
-        that session. ``_catalog_fetched_sessions`` is adapter-wide (and
-        independent of the fast-context seed gate used by ``push()``), so
-        one adapter can drive many concurrent sessions and each gets
-        exactly one fetch.
+        that session (independent of the fast-context seed gate used by
+        ``push()``), so one adapter can drive many concurrent sessions and
+        each gets exactly one fetch.
 
         Usage::
 
@@ -662,19 +838,24 @@ class OpenAIAdapter:
                 instructions=adapter.instructions_provider(
                     base="You are a helpful assistant.",
                     session_id="conv-1",
+                    auth=auth,
                 ),
                 tools=adapter.default_tools(
-                    "conv-1", valid_pack_ids=["PlanRules"],
+                    "conv-1", valid_pack_ids=["PlanRules"], auth=auth,
                 ),
             )
 
         A fetch failure (or an empty server catalog) degrades to the
-        pinned view: if ``make_get_context_pack_tool`` was constructed with
+        pinned view, unless this owner already has a server catalog: if
+        ``make_get_context_pack_tool`` was constructed with
         ``valid_pack_ids``, those ids are surfaced in the block with empty
         description/dataNeeds; otherwise the block is ``{}``. Either way
         the LLM sees the catalog was consulted and the pack tool's allow
         set matches the block (no silent disagreement). A warning is
         logged on fetch failure.
+
+        If ``auth`` is released (or the adapter closed) after this provider
+        was built, each turn logs a warning and returns ``base`` alone.
 
         Args:
             base: Base system instructions the customer owns. The block is
@@ -684,28 +865,46 @@ class OpenAIAdapter:
             session_id: Beacon session this Agent will drive. Pinned to
                 this provider; reuse the adapter + call
                 ``instructions_provider`` again for a new conversation.
-            owner_id: Overrides the adapter-default owner for the
-                session↔owner bind check. Pass when the end-user owner
-                differs from the one passed at adapter construction.
+            owner_id: Ignored for a ``ContextAuth`` / ``ApiKeyAuth``; must
+                match a ``UserContextAuth``'s user.
+            auth: Required. Every turn fetches on its connection.
 
         Raises:
             RuntimeError: If the adapter was constructed with
                 ``use_async=False`` — the Agents SDK ``instructions``
-                callable is async-only.
-            ValueError: If the ``session_id`` is already bound to a
-                different owner (propagated from
-                ``_get_or_create_manager``).
+                callable is async-only — or ``auth`` was released.
+            ValueError: Without ``auth=``, if an ``owner_id=`` differs
+                from a ``UserContextAuth``'s (already known) user id, or if
+                ``session_id`` belongs to another (already known) owner.
+                A turn raises the same once an unknown owner resolves.
         """
         if not self._use_async:
             raise RuntimeError(
                 "OpenAIAdapter.instructions_provider() requires use_async=True; "
                 "the Agents SDK instructions callable is async-only."
             )
-        # Bind manager now so the session↔owner check fails fast at
-        # Agent construction, not on the first turn.
-        self._get_or_create_manager(session_id, owner_id)
+        # Check the owner and connection now so a bad call fails fast at
+        # Agent construction, not on the first turn (no token exchange here —
+        # it would block the event loop).
+        user = require_auth(auth, _NAME)
+        self._check_open()
+        known = self._known_owner(user, owner_id)
+        if known is not None:
+            self._check_session(session_id, known)
 
         async def _provider(run_context: Any, agent: Any) -> str:
+            if self._gone(user):
+                logger.warning(
+                    "[OpenAI] instructions_provider [session=%s]: the auth was "
+                    "released or the adapter closed; returning base instructions",
+                    session_id[:8],
+                )
+                return base
+            _, owner, conn = await self._resolve(
+                session_id, owner_id, user, fallback=False,
+            )
+            self._claim(session_id, owner)
+            catalog = self._catalog
             # Snapshot-then-mark mirrors the Claude adapter: a failed fetch
             # does NOT retry. Uses its own gate (not shared with ``push()``'s
             # fast-context seed) so either call order works.
@@ -713,7 +912,7 @@ class OpenAIAdapter:
             self._catalog_fetched_sessions.add(session_id)
             if is_open:
                 try:
-                    fetched = await self._retrieval_client.get_context_pack_list(
+                    fetched = await conn.retrieval.get_context_pack_list(
                         agent_id=self.agent_id,
                     )
                 except Exception as e:
@@ -724,20 +923,24 @@ class OpenAIAdapter:
                     )
                     # Preserve "server catalog wins once seen": only degrade
                     # to the pinned view if no prior session has populated
-                    # ``_allowed_pack_ids`` from a successful server fetch.
-                    # Empty pinned → empty block, tool rejects everything.
-                    if not self._allowed_pack_ids:
+                    # the allow set. Empty pinned → empty block, tool
+                    # rejects everything.
+                    if not catalog.allowed_ids:
                         self._publish_catalog(self._build_pinned_catalog())
                 else:
-                    self._update_context_pack_list(fetched)
+                    if fetched is None:  # no catalog: same as a failed fetch
+                        if not catalog.allowed_ids:
+                            self._publish_catalog(self._build_pinned_catalog())
+                    else:
+                        self._update_context_pack_list(fetched)
             parts = [base] if base else []
             # The instruction explains the catalog; with no packs it is only cost.
-            if self._allowed_pack_ids:
-                instruction = await self.get_context_pack_instruction(session_id)
-                if not self._context_pack_prompt.present_in(base, instruction):
+            if catalog.allowed_ids:
+                instruction = await catalog.prompt.get(session_id, conn.retrieval)
+                if not catalog.prompt.present_in(base, instruction):
                     parts.append(instruction)
-            if self._allowed_context_pack_list:
-                parts.append(self._allowed_context_pack_list)
+            if catalog.block:
+                parts.append(catalog.block)
             return "\n\n".join(parts)
 
         return _provider
@@ -748,6 +951,8 @@ class OpenAIAdapter:
         self,
         session_id: str | None = None,
         owner_id: str | None = None,
+        *,
+        auth: PerCallAuth | None = None,
     ) -> Any:
         """Return an OpenAI Agents SDK ``@function_tool`` for cross-session memory.
 
@@ -758,8 +963,14 @@ class OpenAIAdapter:
         for audit only (the Beacon read is scoped to owner + agent).
 
         Owner and session are bound server-side here so the model never passes
-        a customer id. ``session_id`` is required for the tool to return a
-        result — an unbound tool degrades to ``not_ready`` (see below).
+        a customer id. Without ``session_id`` each call reads the owner's most
+        recently written session (never another owner's); ``not_ready`` while
+        the owner has none.
+
+        ``auth`` (required) picks the owner and connection, resolved on each
+        call; ``owner_id`` is ignored for a ``ContextAuth`` / ``ApiKeyAuth``.
+        Building the tool with a released ``auth`` raises ``RuntimeError``; a
+        tool whose auth is released later returns ``not_ready``.
         """
         _require_sdk("make_context_retrieval_tool")
         from agents import function_tool  # type: ignore[import-not-found]
@@ -767,6 +978,8 @@ class OpenAIAdapter:
         adapter = self
         bound_session = session_id
         bound_owner = owner_id
+        bound_auth = require_auth(auth, _NAME)
+        self._users.check_usable(bound_auth)
 
         @function_tool(
             name_override="recall_customer_context",
@@ -783,56 +996,54 @@ class OpenAIAdapter:
         async def recall_customer_context(topic: str = "") -> str:
             """Return cross-session customer context, scoped to this agent."""
             import json as _json
-            if bound_session is None:
-                # A tool built without a pinned session has no conversation to
-                # scope the read to. Falling back to the adapter's most-recent
-                # session leaks context between concurrent sessions sharing one
-                # adapter — return not_ready instead.
-                logger.info(
-                    "[OpenAI] recall_customer_context: topic=%r → not_ready "
-                    "(no session bound to tool)", topic,
-                )
-                return _json.dumps({
-                    "status": "not_ready",
-                    "message": (
-                        "Context recall is not available for this turn — the "
-                        "tool was built without a session binding."
-                    ),
-                }, indent=2)
-            # Enforce the session ↔ owner binding BEFORE consulting the cache.
-            # Otherwise a tool bound to (session=A, owner=B) would serve
-            # owner-A's cached context when A seeded the session first —
-            # get_context()'s manager lookup normally rejects that mismatch,
-            # and the cache path must keep the same contract.
+            # Resolve BEFORE consulting the cache: it is keyed by connection,
+            # so one auth never reads another's payload.
             try:
-                adapter._get_or_create_manager(bound_session, bound_owner)
-            except ValueError:
+                sid, owner, conn = await adapter._resolve(
+                    bound_session, bound_owner, bound_auth,
+                )
+            except (ValueError, RuntimeError):
                 logger.info(
                     "[OpenAI] recall_customer_context: owner=%r session_id=%r "
-                    "topic=%r → not_ready (owner mismatch for session)",
+                    "topic=%r → not_ready (no owner or connection)",
                     bound_owner, bound_session, topic,
+                    exc_info=True,
                 )
                 return _json.dumps({
                     "status": "not_ready",
                     "message": (
-                        "Context recall is not available for this turn — the "
-                        "session is bound to a different owner."
+                        "Context recall is not available for this turn — no "
+                        "owner or open connection."
                     ),
                 }, indent=2)
-            # Prefer the payload the push() auto-seed already cached — avoids a
-            # second Beacon round-trip for every turn. Falls back to a live read
-            # when the cache is empty (manual mode, or the seed never ran).
-            context = adapter._seeded_contexts.get(bound_session)
+            if sid is None:
+                logger.info(
+                    "[OpenAI] recall_customer_context: topic=%r → not_ready "
+                    "(the owner has no session yet)", topic,
+                )
+                return _json.dumps({
+                    "status": "not_ready",
+                    "message": (
+                        "Context recall is not available for this turn — "
+                        "there is no conversation yet."
+                    ),
+                }, indent=2)
+            # The turn's first recall serves the payload the auto-seed read
+            # (one Beacon round-trip saved); later recalls read live, so
+            # nothing stale is served after the turn's writes.
+            context = adapter._seeded_contexts.pop((sid, conn.key), None)
             if context is None:
                 context = await adapter.get_context(
-                    bound_session, owner_id=bound_owner,
+                    sid,
+                    owner_id=bound_owner,
+                    auth=bound_auth,
                 )
             has_context = bool(context and context.get("userContext"))
             logger.info(
                 "[OpenAI] recall_customer_context: owner=%r session_id=%r "
                 "topic=%r → has_context=%s",
-                bound_owner or adapter._owner_id,
-                bound_session,
+                owner,
+                sid,
                 topic,
                 has_context,
             )
@@ -847,6 +1058,7 @@ class OpenAIAdapter:
         session_id: str | None = None,
         owner_id: str | None = None,
         *,
+        auth: PerCallAuth | None = None,
         param_defaults: dict[str, Any] | None = None,
         timeout: float | None = CONTEXT_PACK_TIMEOUT_S,
     ) -> Any:
@@ -862,30 +1074,31 @@ class OpenAIAdapter:
 
         One adapter supports at most one pack-tool pinned set: calling this
         method a second time with a different ``valid_pack_ids`` raises
-        ``RuntimeError``. Different sets would race on the shared
-        ``_allowed_pack_ids`` state and silently break one of the two
-        tools. Build a second adapter instance for a second agent.
+        ``RuntimeError``. The pinned set is agent configuration. Build a second adapter instance for a second
+        agent.
 
-        **Side effect at construction time**: the pinned ids are published to
-        the adapter immediately (``_allowed_pack_ids`` and
-        ``_allowed_context_pack_list``) so a tools-only integrator (no
-        ``instructions_provider`` wired) still gets a working pack tool. A
-        successful server catalog fetch later via
-        :meth:`instructions_provider` overrides this with the richer server
-        metadata.
+        The pinned ids are the catalog until a server catalog
+        fetch (via :meth:`instructions_provider`) replaces it with the richer
+        server metadata, so a tools-only integrator (no
+        ``instructions_provider`` wired) still gets a working pack tool.
+        The catalog is per agent, shared by every user of the adapter.
 
         Args:
             valid_pack_ids: the pack ids this agent advertises. Published to
                 the adapter so :meth:`instructions_provider` can surface them
                 in the ``[Available context packs]`` block when the server
                 catalog is empty or unreachable — the block and this tool's
-                allow set are then guaranteed to agree. Any id outside
-                ``self._allowed_pack_ids`` is rejected with
-                ``{"status": "invalid_pack"}`` without a server call.
+                allow set are then guaranteed to agree. Any id outside the
+                catalog is rejected with
+                ``{"status": "invalid_pack"}`` without a pack request.
             session_id / owner_id: bind this tool to a conversation / owner
-                (as with :meth:`make_context_retrieval_tool`). ``session_id``
-                is required for the tool to return a result — an unbound tool
-                degrades to ``not_ready``.
+                (as with :meth:`make_context_retrieval_tool`). Without
+                ``session_id`` each call reads the owner's most recently
+                written session; ``not_ready`` while the owner has none.
+            auth: required. The read runs on its connection (owner = what it
+                resolves to), resolved on each call. Building the tool with a
+                released ``auth`` raises ``RuntimeError``; a tool whose auth
+                is released later is ``not_ready``.
             param_defaults: fixed pack ``params`` merged into every call. The
                 model's ``params`` JSON overrides those keys. Blank values are
                 omitted.
@@ -907,29 +1120,27 @@ class OpenAIAdapter:
         adapter = self
         bound_session = session_id
         bound_owner = owner_id
+        bound_auth = require_auth(auth, _NAME)
+        self._users.check_usable(bound_auth)
         defaults = dict(param_defaults or {})
-        # One adapter supports at most one pack-tool pinned set. A second call
-        # with a different list would race on the shared ``_allowed_pack_ids``
-        # state (last writer wins) and silently break one of the two tools.
+        # One adapter supports at most one pack-tool pinned set (agent
+        # configuration the catalog degrades to). A second call with
+        # a different list would silently change it under the first tool.
         # Build a second adapter instance for a second agent instead.
         new_pinned = list(valid_pack_ids)
         if self._pinned_valid_pack_ids and self._pinned_valid_pack_ids != new_pinned:
             raise RuntimeError(
                 "make_get_context_pack_tool was already called on this adapter "
                 f"with pinned ids {self._pinned_valid_pack_ids!r}; a second "
-                f"call with {new_pinned!r} would race on the shared catalog "
-                "state. Build a second OpenAIAdapter instance for a second "
-                "pack tool."
+                f"call with {new_pinned!r} would change the pinned catalog "
+                "under the first tool. Build a second OpenAIAdapter instance "
+                "for a second pack tool."
             )
-        # Publish pinned ids to the adapter so ``instructions_provider`` can
-        # fall back to them when the server catalog is empty or unreachable.
-        # The pack tool reads ``_allowed_pack_ids`` only; the block and the
-        # tool are kept consistent by ``_publish_catalog``.
-        self._pinned_valid_pack_ids = new_pinned
         # Seed the catalog from pinned eagerly so a tools-only integrator
-        # (no ``instructions_provider`` wired) still has a working pack tool.
-        # A successful server fetch from ``_provider`` will override later.
-        if not self._allowed_pack_ids:
+        # (no ``instructions_provider``) still has a working pack tool. A
+        # successful server fetch from ``_provider`` overrides it later.
+        self._pinned_valid_pack_ids = new_pinned
+        if not self._catalog.allowed_ids:
             self._publish_catalog(self._build_pinned_catalog())
 
         @function_tool(
@@ -981,29 +1192,6 @@ class OpenAIAdapter:
                     ),
                 })
 
-            # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when
-            # the model omits ``context_pack_version`` and the cached catalog
-            # has one for this pack, fill it in.
-            if context_pack_version is None:
-                context_pack_version = adapter._pack_versions.get(context_pack_id)
-
-            allowed = adapter._allowed_pack_ids
-
-            if context_pack_id not in allowed:
-                logger.info(
-                    "[OpenAI] get_context_pack: invalid pack id %r",
-                    context_pack_id,
-                )
-                return envelope({
-                    "status": "invalid_pack",
-                    "context_pack_id": context_pack_id,
-                    "valid_pack_ids": sorted(allowed),
-                    "message": (
-                        f"'{context_pack_id}' is not an available context pack. "
-                        f"Valid pack ids: {', '.join(sorted(allowed))}."
-                    ),
-                })
-
             def not_ready(reason: str) -> dict:
                 logger.info(
                     "[OpenAI] get_context_pack: %r → not_ready (%s)",
@@ -1027,18 +1215,43 @@ class OpenAIAdapter:
                     "pack read requires async mode (use_async=True)"
                 ))
 
-            # A tool built without a session binding cannot fall back to
-            # ``adapter._last_session_id`` — that would serve concurrent
-            # sessions sharing one adapter the wrong conversation's pack.
-            sid = bound_session
-            if not sid:
-                return envelope(not_ready("no session bound to tool"))
-            manager = adapter._get_or_create_manager(sid, bound_owner)
-            resolved_owner = (
-                getattr(manager, "_owner_id", None) or adapter._owner_id
-            )
-            if not resolved_owner:
-                return envelope(not_ready("no owner for this turn"))
+            # Unbound tools read the owner's own last session — never the
+            # adapter's, so concurrent users never see each other's packs.
+            try:
+                sid, resolved_owner, conn = await adapter._resolve(
+                    bound_session, bound_owner, bound_auth,
+                )
+            except (ValueError, RuntimeError):
+                # The reason can name owners; keep it out of the model's view.
+                logger.info(
+                    "[OpenAI] get_context_pack: no connection for session %r",
+                    bound_session, exc_info=True,
+                )
+                return envelope(not_ready("no open connection for this turn"))
+            if sid is None:
+                return envelope(not_ready("no session for this owner yet"))
+            catalog = adapter._catalog
+
+            # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when
+            # the model omits ``context_pack_version`` and the catalog has one for this pack, fill it in.
+            if context_pack_version is None:
+                context_pack_version = catalog.versions.get(context_pack_id)
+
+            allowed = catalog.allowed_ids
+            if context_pack_id not in allowed:
+                logger.info(
+                    "[OpenAI] get_context_pack: invalid pack id %r",
+                    context_pack_id,
+                )
+                return envelope({
+                    "status": "invalid_pack",
+                    "context_pack_id": context_pack_id,
+                    "valid_pack_ids": sorted(allowed),
+                    "message": (
+                        f"'{context_pack_id}' is not an available context pack. "
+                        f"Valid pack ids: {', '.join(sorted(allowed))}."
+                    ),
+                })
 
             # owner_id is bound server-side from the resolved owner — never
             # taken from the model. Blank parameter values are omitted so a
@@ -1050,13 +1263,13 @@ class OpenAIAdapter:
                 context_pack_id, sorted(sent), context_pack_version,
             )
             try:
-                payload = await adapter._retrieval_client.get_context_pack(
+                payload = await conn.retrieval.get_context_pack(
                     sid,
                     resolved_owner,
                     adapter.agent_id,
                     context_pack_id,
                     params=sent,
-                    owner_type=adapter._owner_type,
+                    owner_type=conn.owner_type,
                     context_pack_version=context_pack_version,
                     timeout=timeout,
                 )
@@ -1088,11 +1301,11 @@ class OpenAIAdapter:
                 # unpinned instead of re-sending the stale version.
                 latest = mismatch["version"]
                 if isinstance(latest, int) and not isinstance(latest, bool):
-                    adapter._pack_versions[context_pack_id] = latest
+                    catalog.versions[context_pack_id] = latest
                 else:
-                    adapter._pack_versions.pop(context_pack_id, None)
-                adapter._allowed_context_pack_list = patch_pack_version_in_catalog(
-                    adapter._allowed_context_pack_list, context_pack_id, latest,
+                    catalog.versions.pop(context_pack_id, None)
+                catalog.block = patch_pack_version_in_catalog(
+                    catalog.block, context_pack_id, latest,
                 )
                 return envelope({
                     "status": "version_expired",
@@ -1126,6 +1339,7 @@ class OpenAIAdapter:
         owner_id: str | None = None,
         *,
         valid_pack_ids: list[str] | None = None,
+        auth: PerCallAuth | None = None,
     ) -> list[Any]:
         """SDK-provided Agents SDK tools for this adapter.
 
@@ -1134,35 +1348,38 @@ class OpenAIAdapter:
 
             agent = Agent(
                 ...,
-                tools=[*adapter.default_tools(session_id), *my_tools],
+                tools=[*adapter.default_tools(session_id, auth=auth), *my_tools],
             )
 
         Pass the same ``session_id`` used by
-        :meth:`instructions_provider` / :meth:`run_hooks`; an unbound tool
-        degrades to ``not_ready`` for every call.
+        :meth:`instructions_provider` / :meth:`run_hooks`; unbound tools read
+        the owner's most recently written session.
 
         Includes:
 
         - ``recall_customer_context`` — fast/deep profile read.
         - ``get_context_pack`` — named-pack read for structured detail. The
-          tool reads from ``self._allowed_pack_ids``. ``valid_pack_ids`` is
-          published to the adapter at construction time (eager initial value
-          — tools-only integrators get a working pack tool with no
-          ``instructions_provider`` wired) AND acts as the degrade target if
-          the server catalog fetch returns empty or fails. A successful
-          server catalog fetch replaces both the allow set and the LLM-
-          visible block.
+          tool reads from the adapter's catalog, which starts as
+          ``valid_pack_ids`` (tools-only integrators get a working pack tool
+          with no ``instructions_provider`` wired) and degrades to it if the
+          server catalog fetch returns empty or fails. A successful server
+          catalog fetch replaces both the allow set and LLM-visible
+          block.
+
+        ``auth=`` (required) binds both tools to one end user (see
+        :meth:`make_context_retrieval_tool`).
 
         Kept separate from :meth:`make_context_retrieval_tool` /
         :meth:`make_get_context_pack_tool` so integrators who want a custom
         tool list can still reach the primitives.
         """
         return [
-            self.make_context_retrieval_tool(session_id, owner_id),
+            self.make_context_retrieval_tool(session_id, owner_id, auth=auth),
             self.make_get_context_pack_tool(
                 list(valid_pack_ids or []),
                 session_id,
                 owner_id,
+                auth=auth,
             ),
         ]
 
@@ -1175,12 +1392,13 @@ class OpenAIAdapter:
         *,
         user_input: str | list[dict] | None = None,
         next_hooks: Any = None,
+        auth: PerCallAuth | None = None,
     ) -> Any:
         """Return an Agents SDK ``RunHooks`` that ingests this run as one turn.
 
         Create one per ``Runner.run`` and pass the turn's user input::
 
-            hooks = adapter.run_hooks(session_id, user_input=user_text)
+            hooks = adapter.run_hooks(session_id, user_input=user_text, auth=auth)
             try:
                 result = await Runner.run(agent, user_text, hooks=hooks)
             finally:
@@ -1205,7 +1423,7 @@ class OpenAIAdapter:
         the ``try`` — ``run_streamed`` itself returns before the run executes,
         so flushing right after it would split the turn::
 
-            hooks = adapter.run_hooks(session_id, user_input=user_text)
+            hooks = adapter.run_hooks(session_id, user_input=user_text, auth=auth)
             result = Runner.run_streamed(agent, user_text, hooks=hooks)
             try:
                 async for event in result.stream_events():
@@ -1229,6 +1447,21 @@ class OpenAIAdapter:
         Both will run on every lifecycle event; the adapter's work runs first
         and swallows its own exceptions so the customer's hook always fires.
 
+        ``auth`` (required) picks the owner and connection the turn posts
+        on: ``xid`` for a ``ContextAuth`` / ``ApiKeyAuth`` (``owner_id``
+        ignored), the signed-in user for a ``UserContextAuth``. For a user
+        whose token was never exchanged, the exchange runs (async) on the
+        first hook (``on_agent_start``). Hooks never abort the run: if that
+        exchange fails, the error is logged, this turn's records are dropped,
+        and later hooks skip ingestion. A missing ``auth=``, or an
+        ``owner_id=`` that differs from a known signed-in user's id, raises
+        ``ValueError`` here, before the run starts; a released ``auth``
+        raises ``RuntimeError``. A session belongs to the first owner that
+        writes it: a different owner raises ``ValueError`` here when the
+        owner is known, otherwise on the first hook (the turn is dropped).
+        If the auth is released while the run is still going, the turn's
+        records are dropped with a warning.
+
         Streaming is async-only — raises ``RuntimeError`` under ``use_async=False``.
         """
         if not self._use_async:
@@ -1236,69 +1469,77 @@ class OpenAIAdapter:
                 "OpenAIAdapter.run_hooks() requires use_async=True; the "
                 "Agents SDK RunHooks interface is async-only."
             )
+        # Resolve the owner up front when it is known without a token
+        # exchange; otherwise the hooks resolve it (async) before buffering
+        # anything.
+        user = require_auth(auth, _NAME)
+        self._check_open()
+        owner = self._known_owner(user, owner_id)  # a released auth raises here
+        if owner:
+            self._check_session(session_id, owner)
         cls = _build_run_hooks_class()
-        return cls(self, session_id, owner_id or self._owner_id, next_hooks, user_input)
+        return cls(
+            self, session_id, owner, next_hooks, user_input, user,
+            requested_owner=owner_id,
+        )
 
     # ─── Public API: Shutdown ─────────────────────────────────────
 
     async def close(self) -> None:
-        """Close all session managers and shared clients. Idempotent.
+        """Close every session manager and connection. Idempotent.
 
         Turns captured by ``run_hooks`` but never flushed are posted first.
+        Then every auth's connection closes.
+        Local cleanup only (no Beacon call); later calls raise
+        ``RuntimeError``.
         """
-        for hooks in list(self._unflushed_hooks):
-            logger.warning(
-                "[OpenAI] run_hooks turn %s was never flushed; posting it at "
-                "close(). Call `await hooks.flush()` in a finally after "
-                "Runner.run so a run that ends without a final output is "
-                "ingested right away.", hooks.interaction_id,
-            )
-            await hooks.flush()
-        for sid, manager in list(self._sessions.items()):
-            try:
-                if self._use_async:
-                    await manager.close()
-                else:
-                    manager.close()
-            except Exception as e:
-                logger.warning("Error closing session %s: %s", sid[:8], e)
-        self._sessions.clear()
-        self._context_pack_prompt.clear()
+        async def prepare() -> None:
+            for hooks in list(self._unflushed_hooks):
+                logger.warning(
+                    "[OpenAI] run_hooks turn %s was never flushed; posting it at "
+                    "close(). Call `await hooks.flush()` in a finally after "
+                    "Runner.run so a run that ends without a final output is "
+                    "ingested right away.", hooks.interaction_id,
+                )
+                await hooks.flush()
+            self._catalog.prompt.clear()
 
-        if self._use_async:
-            await self._retrieval_client.close()
-            await self._ingestion_client.close()
-        else:
-            self._retrieval_client.close()
-            self._ingestion_client.close()
+        async def leftovers() -> None:
+            # Managers on no live connection (none expected).
+            managers = list(self._managers.values())
+            self._managers.clear()
+            if self._use_async:
+                await self._close_managers(managers)
+            else:
+                self._close_managers_sync(managers)
 
-    # ─── Properties ───────────────────────────────────────────────
-
-    @property
-    def session_id(self) -> str | None:
-        """Most recently accessed session ID (backward-compat convenience)."""
-        return self._last_session_id
-
-    @property
-    def _last_session_id(self) -> str | None:
-        if self._sessions:
-            return list(self._sessions.keys())[-1]
-        return None
+        # Each connection closes its own managers first (on_close). Runs
+        # once; an overlapping close() waits for it.
+        await self._conns.aclose(prepare=prepare, finish=leftovers)
 
     # ─── Internal ─────────────────────────────────────────────────
 
-    async def _maybe_seed_fast_context(self, session_id: str, owner_id: str | None) -> None:
+    async def _maybe_seed_fast_context(
+        self, session_id: str, owner_id: str | None, auth: Any = None,
+    ) -> None:
         """Seed Beacon fast context on a session's first turn (``auto`` only).
 
         Shared by :meth:`push` and the ``run_hooks`` path, so whichever runs
-        first for a session seeds it.
+        first for a session seeds it. ``owner_id`` is the call's resolved
+        owner; the cached payload is keyed by (session, connection) and the
+        recall tool serves it once.
         """
         is_open = session_id not in self._fast_context_seeded
         if not self._should_inject_fast_context(session_id, is_open=is_open):
             self._fast_context_seeded.add(session_id)
             return
         try:
-            payload = await self.get_context(session_id, owner_id=owner_id)
+            _, _, conn = await self._resolve(
+                session_id, owner_id, auth, fallback=False,
+            )
+            payload = await self.get_context(
+                session_id, owner_id=owner_id, auth=auth,
+            )
         except Exception as e:  # noqa: BLE001
             # Fast-context seed is best-effort — a Beacon failure must
             # never break the turn. Mirrors the Claude hook.
@@ -1308,7 +1549,7 @@ class OpenAIAdapter:
             )
         else:
             if payload:
-                self._seeded_contexts[session_id] = payload
+                self._seeded_contexts[(session_id, conn.key)] = payload
             self._fast_context_seeded.add(session_id)
 
     @staticmethod
@@ -1408,11 +1649,19 @@ def _build_run_hooks_class() -> type:
             owner_id: str | None,
             next_hooks: Any = None,
             user_input: str | list[dict] | None = None,
+            auth: Any = None,
+            *,
+            requested_owner: str | None = None,
         ) -> None:
             super().__init__()
             self._adapter = adapter
             self._session_id = session_id
+            # None only for a signed-in user whose token was never exchanged:
+            # _ensure_owner resolves it (async) before anything is buffered.
             self._owner_id = owner_id
+            self._requested_owner = requested_owner
+            # The call's per-call auth.
+            self._auth = auth
             self._next = next_hooks
             # Dedupe across repeated on_llm_end calls within one agent run. The
             # SDK gives each Responses item a stable id (or call_id); items
@@ -1427,12 +1676,66 @@ def _build_run_hooks_class() -> type:
             # id-less items (Chat Completions __fake_id__, reasoning without
             # an id) in one turn don't share a local event_id.
             self._fallback_offset = 0
+            self._deferred_input: list[dict] = []
+            # Set once the adapter's own work failed (token exchange, owner
+            # refusal, released auth): later hooks skip it, so the
+            # customer's run is never aborted by ingestion.
+            self._dead = False
             if user_input:
                 entries = (
                     [{"role": "user", "content": user_input}]
                     if isinstance(user_input, str) else list(user_input)
                 )
-                self._buffer(entries)
+                if self._owner_id is None:
+                    self._deferred_input = entries
+                    # Tracked so release()/close() still post it.
+                    self._adapter._unflushed_hooks.add(self)
+                else:
+                    self._buffer(entries)
+
+        async def _ensure_owner(self) -> None:
+            """Resolve a not-yet-exchanged user's owner, then buffer the user input.
+
+            A released auth raises ``RuntimeError`` before any token exchange.
+            """
+            if self._owner_id is not None or self._auth is None:
+                return
+            owner = await self._adapter._users.owner(self._auth, self._requested_owner)
+            # One session, one owner: refuse before buffering anything.
+            self._adapter._check_session(self._session_id, owner)
+            self._owner_id = owner
+            deferred, self._deferred_input = self._deferred_input, []
+            self._buffer(deferred)
+
+        def _drop(self, error: BaseException) -> None:
+            """Stop this turn after the adapter's own work failed; never raises."""
+            self._dead = True
+            dropped = len(self._pending) + len(self._deferred_input)
+            self._pending, self._deferred_input = [], []
+            self._adapter._unflushed_hooks.discard(self)
+            # A released / closed auth is the app's own doing: warn, not error.
+            log = logger.warning if self._released() else logger.error
+            log(
+                "[OpenAI] run_hooks turn %s stopped ingesting (%s: %s); "
+                "%d record(s) dropped. The agent run continues.",
+                self.interaction_id, type(error).__name__, error,
+                dropped,
+            )
+
+        def _released(self) -> bool:
+            return self._auth is not None and self._adapter._gone(self._auth)
+
+        async def _guard(self, work: Any) -> None:
+            """Run the adapter's part of a hook; a failure ends this turn's ingestion."""
+            if self._dead:
+                return
+            if self._released():
+                self._drop(RuntimeError("the auth was released"))
+                return
+            try:
+                await work()
+            except Exception as e:  # noqa: BLE001 — hooks never abort the run
+                self._drop(e)
 
         def _buffer(self, items: list[dict]) -> None:
             if not items:
@@ -1450,38 +1753,60 @@ def _build_run_hooks_class() -> type:
                 self._adapter._unflushed_hooks.add(self)
 
         async def flush(self) -> None:
-            """Post the records captured so far as one batch. Idempotent."""
-            records, self._pending = self._pending, []
-            self._adapter._unflushed_hooks.discard(self)
-            if not records:
+            """Post the records captured so far as one batch. Idempotent; never raises."""
+            if self._dead:
+                return
+            if self._released():
+                # Buffered after release()'s flush: never post on a released auth.
+                self._drop(RuntimeError("the auth was released"))
                 return
             try:
+                await self._ensure_owner()
+            except Exception as e:  # noqa: BLE001
+                # No owner (exchange failed, refused, released): nothing can post.
+                self._drop(e)
+                return
+            records, self._pending = self._pending, []
+            try:
+                if not records:
+                    return
                 await self._adapter.ingest(
-                    self._session_id, records, owner_id=self._owner_id,
+                    self._session_id, records,
+                    owner_id=self._owner_id,
+                    auth=self._auth,
                 )
             except Exception as e:  # noqa: BLE001
                 # Hooks are best-effort: a Beacon failure must never break the
                 # agent's run. Mirror the IngestionCallbacks contract.
-                logger.warning(
-                    "[OpenAI] run_hooks ingest failed (best-effort): %s", e,
+                logger.error(
+                    "[OpenAI] run_hooks ingest failed; %d record(s) dropped: %s",
+                    len(records), e,
                 )
+            finally:
+                # Records a hook buffered while this flush awaited stay tracked.
+                if not self._pending and not self._deferred_input:
+                    self._adapter._unflushed_hooks.discard(self)
 
         async def on_llm_end(
             self, context: Any, agent: Any, response: Any,
         ) -> None:
-            output = getattr(response, "output", None) or []
-            items: list[dict] = []
-            for raw in output:
-                item = _normalize_item(raw)
-                if not item:
-                    continue
-                item_id = _real_item_id(item)
-                if item_id and item_id in self._seen_item_ids:
-                    continue
-                if item_id:
-                    self._seen_item_ids.add(item_id)
-                items.append(item)
-            self._buffer(items)
+            async def work() -> None:
+                await self._ensure_owner()
+                output = getattr(response, "output", None) or []
+                items: list[dict] = []
+                for raw in output:
+                    item = _normalize_item(raw)
+                    if not item:
+                        continue
+                    item_id = _real_item_id(item)
+                    if item_id and item_id in self._seen_item_ids:
+                        continue
+                    if item_id:
+                        self._seen_item_ids.add(item_id)
+                    items.append(item)
+                self._buffer(items)
+
+            await self._guard(work)
             if self._next is not None:
                 await self._next.on_llm_end(context, agent, response)
 
@@ -1498,34 +1823,45 @@ def _build_run_hooks_class() -> type:
             # every empty-id invocation would share one event_id.
             # Mint a per-invocation uuid when the SDK gives us nothing so each
             # tool_result gets a distinct event_id.
-            raw_call_id = getattr(context, "tool_call_id", None) or ""
-            if raw_call_id and raw_call_id != _PLACEHOLDER_ID:
-                call_id = raw_call_id
-            else:
-                call_id = f"tool-{_uuid4().hex}"
-            if isinstance(result, str):
-                output_text = result
-            else:
-                try:
-                    output_text = _json.dumps(result, default=str)
-                except (TypeError, ValueError):
-                    output_text = str(result)
-            item = {
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": output_text,
-            }
-            self._buffer([item])
+            async def work() -> None:
+                await self._ensure_owner()
+                raw_call_id = getattr(context, "tool_call_id", None) or ""
+                if raw_call_id and raw_call_id != _PLACEHOLDER_ID:
+                    call_id = raw_call_id
+                else:
+                    call_id = f"tool-{_uuid4().hex}"
+                if isinstance(result, str):
+                    output_text = result
+                else:
+                    try:
+                        output_text = _json.dumps(result, default=str)
+                    except (TypeError, ValueError):
+                        output_text = str(result)
+                item = {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output_text,
+                }
+                self._buffer([item])
+
+            await self._guard(work)
             if self._next is not None:
                 await self._next.on_tool_end(context, agent, tool, result)
 
         # Pass-through for the other lifecycle methods — don't drop user hooks.
         async def on_agent_start(self, context: Any, agent: Any) -> None:
-            # First run for a session seeds fast context under "auto" (the
-            # adapter gates it per session, so later agents/turns no-op).
-            await self._adapter._maybe_seed_fast_context(
-                self._session_id, self._owner_id,
-            )
+            async def work() -> None:
+                # A not-yet-exchanged user's owner resolves here; a failure
+                # (owner_id with auth=, released auth) stops this
+                # turn's ingestion and is logged — the run itself goes on.
+                await self._ensure_owner()
+                # First run for a session seeds fast context under "auto" (the
+                # adapter gates it per session, so later agents/turns no-op).
+                await self._adapter._maybe_seed_fast_context(
+                    self._session_id, self._owner_id, self._auth,
+                )
+
+            await self._guard(work)
             if self._next is not None:
                 await self._next.on_agent_start(context, agent)
 

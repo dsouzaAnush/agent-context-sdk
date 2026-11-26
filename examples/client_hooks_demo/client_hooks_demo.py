@@ -20,7 +20,11 @@ from pathlib import Path
 from agentic_context import AgentContextClient, CONTEXT_PACK_INSTRUCTION
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from _demo_auth import anthropic_api_key, build_auth  # noqa: E402
+from _demo_auth import (  # noqa: E402
+    anthropic_api_key,
+    build_auth,
+    build_auth_service_account,
+)
 
 
 # ── Env / gateway helpers ────────────────────────────────────────────────
@@ -280,7 +284,6 @@ def _build_ace_hooks(
     auth,
     agent_id: str,
     title: str,
-    owner_id: str | None = None,
     owner_type: str | None = None,
 ):
     """UserPromptSubmit / Stop → start_conversation + ingest_customer_message / ingest_agent_message."""
@@ -298,8 +301,8 @@ def _build_ace_hooks(
                 "auth": auth,
                 "agent_id": agent_id,
             }
-            if owner_id:
-                open_kwargs["owner_id"] = owner_id
+            # No owner_id=: a ContextAuth's owner is its xid, a
+            # UserContextAuth's is the signed-in user.
             if owner_type:
                 open_kwargs["owner_type"] = owner_type
             opened = await asyncio.to_thread(ace.start_conversation, **open_kwargs)
@@ -492,7 +495,10 @@ async def main_async(
     _install_pretty_wire_hooks()
 
     agent_id = _require("BEACON_AGENT_ID")
-    auth = build_auth(agent_id)
+    # A customer owner id → service-account ContextAuth(aid=agent_id,
+    # xid=owner_id), whose owner is the xid; none → the signed-in
+    # UserContextAuth user is the owner.
+    auth = build_auth_service_account(agent_id, owner_id) if owner_id else build_auth(agent_id)
     ace = AgentContextClient()
     session_id = f"client-hooks-{uuid.uuid4().hex[:8]}"
 
@@ -505,7 +511,6 @@ async def main_async(
         auth=auth,
         agent_id=agent_id,
         title="client-hooks-demo",
-        owner_id=owner_id,
         owner_type=owner_type,
     )
     server, allowed = _mcp_tools_from_ace(ace)
@@ -543,8 +548,8 @@ async def main_async(
     print(f"session={session_id} (open on first UserPromptSubmit)")
     if owner_id:
         print(
-            f"owner_id={owner_id} owner_type={owner_type or '(auth default)'} "
-            f"(auth user={getattr(auth, 'user_id', None)!r})"
+            f"owner_id={owner_id} (ContextAuth xid) "
+            f"owner_type={owner_type or '(auth default)'}"
         )
     else:
         print(
@@ -608,9 +613,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--owner-id",
-        default=os.environ.get("BEACON_OWNER_ID"),
-        help="Customer owner_id for AgentContextClient (defaults to $BEACON_OWNER_ID, "
-        "else the signed-in UserContextAuth user).",
+        "--xid",
+        dest="owner_id",
+        default=None,
+        help="Customer owner id (--xid is the same flag). Opt-in: when passed, auth is a service-account "
+        "ContextAuth with xid=<owner id> (needs SF_PRIVATE_KEY_PATH, SF_SUBJECT). "
+        "Omitted (default), you sign in and the UserContextAuth user is the owner.",
     )
     parser.add_argument(
         "--owner-type",

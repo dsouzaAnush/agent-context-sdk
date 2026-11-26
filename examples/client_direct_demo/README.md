@@ -151,7 +151,7 @@ START → pre_turn → agent ⇄ tools → post_turn → END
 
 | Flag / env | Default | Purpose |
 |---|---|---|
-| `--owner-id` / `$BEACON_OWNER_ID` | signed-in auth user | Customer `owner_id` for AgentContextClient (distinct from auth subject when set). |
+| `--owner-id` / `--xid` | signed-in auth user | Customer owner id (opt-in; `$BEACON_OWNER_ID` is not read). When passed, auth switches to a service-account `ContextAuth(aid=$BEACON_AGENT_ID, xid=<owner id>)` (owner = `xid`; needs `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT`). Omitted, you sign in and the `UserContextAuth` user is the owner. |
 | `--owner-type` | `individual` if owner id starts with `003`, else auth default | Beacon owner type. |
 | `--scripted` | off | Non-interactive: `hi` + pack follow-up, then exit. |
 | `BEACON_AGENT_ID` | required | Registered Beacon agent. |
@@ -165,7 +165,7 @@ START → pre_turn → agent ⇄ tools → post_turn → END
 | `SF_CONSUMER_KEY` | Connected App consumer key. |
 | `SF_LOGIN_URL` | Salesforce login host, no scheme. |
 | `BEACON_AGENT_ID` | `agent_id` header + a360 `aid`. |
-| `BEACON_OWNER_ID` | Optional customer owner override (same as `--owner-id`). |
+| `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT` | Service-account JWT flow; needed only with `--owner-id`. |
 | `ANTHROPIC_API_KEY` | Anthropic or gateway key; falls back to `devbar auth claude`. |
 | `ANTHROPIC_BASE_URL` | Optional Anthropic-compatible endpoint (e.g. the SF model gateway); defaults to `api.anthropic.com`. |
 | `ANTHROPIC_MODEL` | Optional model override. |

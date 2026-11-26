@@ -44,12 +44,11 @@ pytestmark = pytest.mark.skipif(
 
 from agentic_context_claude import ClaudeAdapter
 
-CREDS = {
-    "private_key": "-----BEGIN PRIVATE KEY-----\nMIIfake\n-----END PRIVATE KEY-----",
-    "consumer_key": "3MVG.test",
-    "subject": "user@org.com",
-    "login_url": "login.salesforce.com",
-}
+from ._auth import ctx_auth, signed_in  # noqa: F401, E402
+
+# One end user (owner = xid) for the tests that don't care which.
+AUTH = ctx_auth("user-001")
+
 FAKE_TOKEN = "test-key"
 FAKE_BASE_URL = "https://beacon.test"
 
@@ -57,12 +56,8 @@ FAKE_BASE_URL = "https://beacon.test"
 @pytest.fixture
 def mock_async_clients():
     """Mock async clients + faked ContextAuth exchange (mirrors test_hooks.py)."""
-    with patch("agentic_context_claude.adapter.AsyncIngestionClient") as MockIngestion, \
-         patch("agentic_context_claude.adapter.AsyncRetrievalClient") as MockRetrieval, \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = (FAKE_TOKEN, FAKE_BASE_URL)
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.AsyncIngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.AsyncRetrievalClient") as MockRetrieval:
 
         ingestion = MagicMock()
         ingestion.add_entries = AsyncMock(return_value={})
@@ -88,8 +83,6 @@ def mock_async_clients():
 def _make_adapter():
     return ClaudeAdapter(
         agent_id="agent-test",
-        owner_id="user-001",
-        **CREDS,
         use_async=True,
     )
 
@@ -123,7 +116,7 @@ async def _prompt_submit(options, conversation_id: str = "sdk") -> str:
 class TestToolSurface:
     def test_make_context_retrieval_tool_returns_sdk_tool(self, mock_async_clients):
         adapter = _make_adapter()
-        t = adapter.make_context_retrieval_tool("conv-1", "user-001")
+        t = adapter.make_context_retrieval_tool("conv-1", "user-001", auth=AUTH)
         assert getattr(t, "name", None) == "recall_customer_context"
 
     def test_default_tools_contains_recall_and_pack(self, mock_async_clients):
@@ -131,14 +124,14 @@ class TestToolSurface:
         read) and the pack-call tool (named-pack POST for data not in the
         recall)."""
         adapter = _make_adapter()
-        tools = adapter.default_tools("conv-1", "user-001")
+        tools = adapter.default_tools("conv-1", "user-001", auth=AUTH)
         assert len(tools) == 2
         names = {t.name for t in tools}
         assert names == {"recall_customer_context", "get_context_pack"}
 
     def test_mcp_server_builds(self, mock_async_clients):
         adapter = _make_adapter()
-        server = adapter.mcp_server("conv-1", "user-001")
+        server = adapter.mcp_server("conv-1", "user-001", auth=AUTH)
         # create_sdk_mcp_server returns an McpSdkServerConfig-shaped object.
         assert server is not None
 
@@ -178,7 +171,7 @@ class TestApplyTo:
     def test_wires_server_tool_and_hooks(self, mock_async_clients):
         adapter = _make_adapter()
         opts = self._options(system_prompt="You are a support agent.")
-        out = adapter.apply_to(opts, "conv-apply", "user-001")
+        out = adapter.apply_to(opts, "conv-apply", "user-001", auth=AUTH)
 
         # context server registered under default key "context"
         assert "context" in out.mcp_servers
@@ -199,7 +192,7 @@ class TestApplyTo:
         mock_async_clients["retrieval"].get_system_prompt = AsyncMock(return_value="SERVER INSTR")
         mock_async_clients["retrieval"].get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
         adapter = _make_adapter()
-        out = adapter.apply_to(self._options(system_prompt="P"), "conv-apply-i", "user-001")
+        out = adapter.apply_to(self._options(system_prompt="P"), "conv-apply-i", "user-001", auth=AUTH)
         ctx = await _prompt_submit(out)
         assert "SERVER INSTR" in ctx
         assert CONTEXT_PACK_INSTRUCTION not in ctx
@@ -217,7 +210,7 @@ class TestApplyTo:
         mock_async_clients["retrieval"].get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
         adapter = _make_adapter()
         opts = self._options(system_prompt=f"P\n\n{CONTEXT_PACK_INSTRUCTION}")
-        out = adapter.apply_to(opts, "conv-apply-dup", "user-001")
+        out = adapter.apply_to(opts, "conv-apply-dup", "user-001", auth=AUTH)
         ctx = await _prompt_submit(out)
         assert "PlanRules" in ctx
         assert "SERVER INSTR" not in ctx
@@ -231,7 +224,7 @@ class TestApplyTo:
         opts = self._options(system_prompt={
             "type": "preset", "preset": "claude_code", "append": "P\n\nSERVER INSTR",
         })
-        out = adapter.apply_to(opts, "conv-apply-dup2", "user-001")
+        out = adapter.apply_to(opts, "conv-apply-dup2", "user-001", auth=AUTH)
         ctx = await _prompt_submit(out)
         assert "PlanRules" in ctx
         assert "SERVER INSTR" not in ctx
@@ -239,7 +232,7 @@ class TestApplyTo:
     def test_does_not_mutate_input_options(self, mock_async_clients):
         adapter = _make_adapter()
         opts = self._options(system_prompt="P", allowed_tools=["some_other_tool"])
-        out = adapter.apply_to(opts, "conv-apply2", "user-001")
+        out = adapter.apply_to(opts, "conv-apply2", "user-001", auth=AUTH)
         assert out is not opts
         # original untouched
         assert opts.allowed_tools == ["some_other_tool"]
@@ -253,7 +246,7 @@ class TestApplyTo:
             mcp_servers={"weather": sentinel_server},
             allowed_tools=["mcp__weather__forecast"],
         )
-        out = adapter.apply_to(opts, "conv-apply3", "user-001")
+        out = adapter.apply_to(opts, "conv-apply3", "user-001", auth=AUTH)
         # existing server preserved, memory added alongside
         assert out.mcp_servers["weather"] is sentinel_server
         assert "context" in out.mcp_servers
@@ -266,7 +259,7 @@ class TestApplyTo:
         adapter = _make_adapter()
         opts = self._options(mcp_servers={"context": object()})
         # A different server_name sidesteps the clobber and renames the wire tool.
-        out = adapter.apply_to(opts, "conv-apply5", "user-001", server_name="packs")
+        out = adapter.apply_to(opts, "conv-apply5", "user-001", server_name="packs", auth=AUTH)
         assert "packs" in out.mcp_servers
         # Custom server_name reaches both tool wire names.
         assert "mcp__packs__get_context_pack" in out.allowed_tools
@@ -275,10 +268,11 @@ class TestApplyTo:
     def test_idempotent_double_apply(self, mock_async_clients):
         adapter = _make_adapter()
         opts = self._options(system_prompt="P")
-        once = adapter.apply_to(opts, "conv-apply6", "user-001")
+        once = adapter.apply_to(opts, "conv-apply6", "user-001", auth=AUTH)
         # Second apply must not duplicate either whitelisted tool wire name.
         twice = adapter.apply_to(
             once, "conv-apply6", "user-001", add_system_prompt_guidance=False,
+            auth=AUTH,
         )
         assert twice.allowed_tools.count("mcp__context__get_context_pack") == 1
         assert twice.allowed_tools.count("mcp__context__recall_customer_context") == 1
@@ -291,8 +285,8 @@ class TestApplyTo:
         adapter = _make_adapter()
         mine = HookMatcher(matcher=".*", hooks=[lambda *a: {}])
         opts = self._options(hooks={"Stop": [mine]})
-        once = adapter.apply_to(opts, "conv-apply8", "user-001")
-        twice = adapter.apply_to(once, "conv-apply8", "user-001")
+        once = adapter.apply_to(opts, "conv-apply8", "user-001", auth=AUTH)
+        twice = adapter.apply_to(once, "conv-apply8", "user-001", auth=AUTH)
         assert twice.hooks["Stop"][0] is mine
         assert len(twice.hooks["Stop"]) == 2
         assert len(twice.hooks["UserPromptSubmit"]) == 1
@@ -301,9 +295,10 @@ class TestApplyTo:
         """Only this adapter's own matchers are replaced — another adapter's
         hooks on the same options are the caller's business."""
         first, second = _make_adapter(), _make_adapter()
-        opts = first.apply_to(self._options(), "conv-apply9", "user-001")
+        opts = first.apply_to(self._options(), "conv-apply9", "user-001", auth=AUTH)
         out = second.apply_to(
             opts, "conv-apply9", "user-001", add_system_prompt_guidance=False,
+            auth=AUTH,
         )
         assert len(out.hooks["Stop"]) == 2
 
@@ -312,7 +307,7 @@ class TestApplyTo:
         adapter = _make_adapter()
         mine = HookMatcher(matcher=".*", hooks=[lambda *a: {}])
         opts = self._options(hooks={"Stop": [mine], "PreToolUse": [mine]})
-        out = adapter.apply_to(opts, "conv-apply7", "user-001")
+        out = adapter.apply_to(opts, "conv-apply7", "user-001", auth=AUTH)
         # my Stop matcher survives, ours appended after it
         assert out.hooks["Stop"][0] is mine
         assert len(out.hooks["Stop"]) == 2
@@ -334,6 +329,7 @@ class TestApplyTo:
         adapter = _make_adapter()
         out = adapter.apply_to(
             self._options(system_prompt=system_prompt), "conv-apply8", "user-001",
+            auth=AUTH,
         )
         assert out.system_prompt == system_prompt
 
@@ -343,6 +339,7 @@ class TestApplyTo:
         opts = self._options(system_prompt="P")
         out = adapter.apply_to(
             opts, "conv-apply12", "user-001", add_system_prompt_guidance=False,
+            auth=AUTH,
         )
         assert out.system_prompt == "P"
         assert "CONTEXT PACKS" not in await _prompt_submit(out)
@@ -361,7 +358,7 @@ class TestApplyTo:
         adapter = _make_adapter()
         opts = make_options(self._options)
         with pytest.raises(exc, match=match):
-            adapter.apply_to(opts, "conv-apply-err", "user-001")
+            adapter.apply_to(opts, "conv-apply-err", "user-001", auth=AUTH)
 
 
 # ─── Recall tool behaviour (single owner-scoped read) ─────────────────────────
@@ -374,9 +371,8 @@ class TestRecall:
     @pytest.mark.asyncio
     async def test_recall_returns_user_context(self, mock_async_clients):
         adapter = _make_adapter()
-        # Prime a session so _last_session_id resolves.
-        adapter.hooks("conv-recall", "user-001")
-        tool_obj = adapter.make_context_retrieval_tool("conv-recall", "user-001")
+        adapter.hooks("conv-recall", "user-001", auth=AUTH)
+        tool_obj = adapter.make_context_retrieval_tool("conv-recall", "user-001", auth=AUTH)
 
         result = await _invoke(tool_obj, {"topic": "billing"})
         assert "User prefers dark mode" in _text(result)
@@ -392,8 +388,8 @@ class TestRecall:
     async def test_empty_context_returns_empty_userContext(self, mock_async_clients):
         mock_async_clients["retrieval"].get_context.return_value = None
         adapter = _make_adapter()
-        adapter.hooks("conv-empty", "user-001")
-        tool_obj = adapter.make_context_retrieval_tool("conv-empty", "user-001")
+        adapter.hooks("conv-empty", "user-001", auth=AUTH)
+        tool_obj = adapter.make_context_retrieval_tool("conv-empty", "user-001", auth=AUTH)
         result = await _invoke(tool_obj, {})
         assert '"userContext": []' in _text(result)
 
@@ -405,8 +401,8 @@ class TestAuditLog:
     @pytest.mark.asyncio
     async def test_recall_logs_has_context(self, mock_async_clients, caplog):
         adapter = _make_adapter()
-        adapter.hooks("conv-log", "user-001")
-        tool_obj = adapter.make_context_retrieval_tool("conv-log", "user-001")
+        adapter.hooks("conv-log", "user-001", auth=AUTH)
+        tool_obj = adapter.make_context_retrieval_tool("conv-log", "user-001", auth=AUTH)
         with caplog.at_level(logging.INFO, logger="agentic_context_claude.adapter"):
             await _invoke(tool_obj, {"topic": "billing"})
         audit = [r for r in caplog.records if "recall_customer_context" in r.getMessage()]
@@ -417,8 +413,8 @@ class TestAuditLog:
     @pytest.mark.asyncio
     async def test_recall_log_omits_payload(self, mock_async_clients, caplog):
         adapter = _make_adapter()
-        adapter.hooks("conv-log2", "user-001")
-        tool_obj = adapter.make_context_retrieval_tool("conv-log2", "user-001")
+        adapter.hooks("conv-log2", "user-001", auth=AUTH)
+        tool_obj = adapter.make_context_retrieval_tool("conv-log2", "user-001", auth=AUTH)
         with caplog.at_level(logging.INFO, logger="agentic_context_claude.adapter"):
             await _invoke(tool_obj, {"topic": "account"})
         audit = [r for r in caplog.records if "recall_customer_context" in r.getMessage()]

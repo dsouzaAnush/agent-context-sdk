@@ -7,8 +7,11 @@
 ``agent.run()`` is the turn boundary (returns once after the tool loop); ingest
 is triggered there, not here. These hooks only capture:
 
-- ``_ChatMiddleware`` — per LLM call; intermediate assistant text/reasoning as
-  Trace when tools follow. Skips streaming so it never consumes a ResponseStream.
+- ``_ChatMiddleware`` — per LLM call; ``text_reasoning`` and assistant text
+  sent with a tool call as ``agent_reasoning`` Traces, the final reply as an
+  ``agent_response``. Skips streaming so it never consumes a ResponseStream.
+- Pass both middlewares one ``records`` list so a turn's records stay in the
+  order they happened (reasoning, tool_call, tool_result, … reply).
 - ``_FunctionMiddleware`` — per tool call; ``tool_call`` before ``call_next``,
   ``tool_result`` after (name + args / result).
 
@@ -23,7 +26,7 @@ from typing import Any
 
 from agent_framework import ChatMiddleware, FunctionMiddleware
 
-from .transformer import RecordTransformer, as_dict
+from .transformer import RecordTransformer, as_dict, is_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +40,21 @@ class _ChatMiddleware(ChatMiddleware):
 
     def __init__(
         self, transformer: RecordTransformer, session_id: str, interaction_id: str,
+        records: list[Any] | None = None,
     ) -> None:
         self._transformer = transformer
         self._session_id = session_id
         self._interaction_id = interaction_id
-        self.records: list[Any] = []
+        self.records: list[Any] = [] if records is None else records
+        self._steps = 0
+
+    def _reasoning(self, text: str) -> Any:
+        # One id per reasoning record, so _dedupe keeps every step of the turn.
+        self._steps += 1
+        return self._transformer.agent_reasoning(
+            text, self._session_id, self._interaction_id,
+            event_id=f"{self._interaction_id}-reasoning-{self._steps}",
+        )
 
     async def process(self, context: Any, call_next: Any) -> None:
         await call_next()
@@ -55,28 +68,25 @@ class _ChatMiddleware(ChatMiddleware):
     def _capture(self, result: Any) -> None:
         if result is None:
             return
-        finish = (getattr(result, "finish_reason", None) or "").lower()
-        messages = getattr(result, "messages", None) or []
+        finish_tool = "tool" in (getattr(result, "finish_reason", None) or "").lower()
         texts: list[str] = []
-        for message in messages:
-            for content in getattr(message, "contents", None) or []:
-                if getattr(content, "type", None) == "text" and getattr(content, "text", None):
-                    texts.append(content.text)
-                elif getattr(content, "type", None) == "text_reasoning":
-                    self.records.append(
-                        self._transformer.agent_reasoning(
-                            content.text or "", self._session_id, self._interaction_id,
-                        )
-                    )
+        for message in getattr(result, "messages", None) or []:
+            contents = getattr(message, "contents", None) or []
+            # Text sent with a tool call is reasoning. Some clients report
+            # finish_reason="stop" with tool calls, so check the contents too.
+            tool_step = finish_tool or any(is_tool_call(c) for c in contents)
+            for content in contents:
+                kind = getattr(content, "type", None)
+                if kind == "text_reasoning":
+                    self.records.append(self._reasoning(content.text or ""))
+                elif kind == "text" and getattr(content, "text", None):
+                    # One record per text content, as from_message makes, so
+                    # collect_turn_records can match it against the response.
+                    if tool_step:
+                        self.records.append(self._reasoning(content.text))
+                    else:
+                        texts.append(content.text)
         joined = "\n".join(texts)
-        if "tool" in finish:
-            if joined:
-                self.records.append(
-                    self._transformer.agent_reasoning(
-                        joined, self._session_id, self._interaction_id,
-                    )
-                )
-            return
         if joined:
             self.records.append(
                 self._transformer.agent_response(
@@ -104,11 +114,12 @@ class _FunctionMiddleware(FunctionMiddleware):
 
     def __init__(
         self, transformer: RecordTransformer, session_id: str, interaction_id: str,
+        records: list[Any] | None = None,
     ) -> None:
         self._transformer = transformer
         self._session_id = session_id
         self._interaction_id = interaction_id
-        self.records: list[Any] = []
+        self.records: list[Any] = [] if records is None else records
 
     async def process(self, context: Any, call_next: Any) -> None:
         function = getattr(context, "function", None)

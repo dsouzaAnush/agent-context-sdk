@@ -9,7 +9,7 @@ the adapter fetches ``get_context_pack_list(agent_id=…)`` from Beacon,
 caches the formatted ``[Available context packs]\\n<json>`` block, and
 every subsequent turn's instructions callable appends it to the
 customer's ``base`` string. The LLM sees which pack ids exist; the pack
-tool's ``_allowed_pack_ids`` is populated for server-side validation.
+tool's allow set is populated for server-side validation.
 """
 from __future__ import annotations
 
@@ -21,7 +21,9 @@ import pytest
 from agentic_context import CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_LIST_MARKER
 from agentic_context_openai import OpenAIAdapter
 
-from .test_adapter import CREDS, mock_async_clients, mock_sync_clients  # noqa: F401
+from ._auth import ctx_auth
+
+AUTH = ctx_auth("u@test")
 
 
 # ─── Shared pack-catalog response ─────────────────────────────────
@@ -49,16 +51,17 @@ PACK_CATALOG = {
 @pytest.mark.asyncio
 async def test_fetches_on_first_turn_and_appends_block(mock_async_clients) -> None:
     """First turn fetches the catalog, appends the block to ``base`` and
-    publishes ``_allowed_pack_ids``; later turns reuse the cached block."""
-    adapter = OpenAIAdapter(agent_id="agent-A", owner_id="u@test", **CREDS)
+    publishes the owner's allow set; later turns reuse the cached block."""
+    adapter = OpenAIAdapter(agent_id="agent-A")
     mock_async_clients["retrieval"].get_context_pack_list = AsyncMock(
         return_value=PACK_CATALOG,
     )
     provider = adapter.instructions_provider(
         base="You are a helpful assistant.",
         session_id="conv-1",
+        auth=AUTH,
     )
-    assert adapter._allowed_pack_ids == set()  # empty until first fire
+    assert adapter._catalog.allowed_ids == set()  # empty until first fire
 
     out = await provider(run_context=None, agent=None)
 
@@ -70,7 +73,7 @@ async def test_fetches_on_first_turn_and_appends_block(mock_async_clients) -> No
     tail = out.split(CONTEXT_PACK_LIST_MARKER + "\n", 1)[1]
     parsed = json.loads(tail)
     assert set(parsed) == {"PlanRules", "Claims"}
-    assert adapter._allowed_pack_ids == {"PlanRules", "Claims"}
+    assert adapter._catalog.allowed_ids == {"PlanRules", "Claims"}
 
     out2 = await provider(run_context=None, agent=None)
     out3 = await provider(run_context=None, agent=None)
@@ -81,12 +84,12 @@ async def test_fetches_on_first_turn_and_appends_block(mock_async_clients) -> No
 
 @pytest.mark.asyncio
 async def test_distinct_sessions_each_trigger_their_own_fetch(mock_async_clients) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     mock_async_clients["retrieval"].get_context_pack_list = AsyncMock(
         return_value=PACK_CATALOG,
     )
-    p1 = adapter.instructions_provider(base="B", session_id="conv-1")
-    p2 = adapter.instructions_provider(base="B", session_id="conv-2")
+    p1 = adapter.instructions_provider(base="B", session_id="conv-1", auth=AUTH)
+    p2 = adapter.instructions_provider(base="B", session_id="conv-2", auth=AUTH)
 
     await p1(run_context=None, agent=None)
     await p2(run_context=None, agent=None)
@@ -129,11 +132,11 @@ async def test_distinct_sessions_each_trigger_their_own_fetch(mock_async_clients
 async def test_degraded_catalog_falls_back_to_pinned(
     mock_async_clients, fetch, pinned, expected_block, expected_ids,
 ) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     mock_async_clients["retrieval"].get_context_pack_list = fetch
     if pinned is not None:
-        adapter.make_get_context_pack_tool(pinned, session_id="conv-1")
-    provider = adapter.instructions_provider(base="BASE", session_id="conv-1")
+        adapter.make_get_context_pack_tool(pinned, session_id="conv-1", auth=AUTH)
+    provider = adapter.instructions_provider(base="BASE", session_id="conv-1", auth=AUTH)
 
     out = await provider(run_context=None, agent=None)
 
@@ -143,7 +146,7 @@ async def test_degraded_catalog_falls_back_to_pinned(
     assert json.loads(tail) == expected_block
     if not expected_block:
         assert out == f"BASE\n\n{CONTEXT_PACK_LIST_MARKER}\n{{}}"
-    assert adapter._allowed_pack_ids == expected_ids
+    assert adapter._catalog.allowed_ids == expected_ids
 
 
 @pytest.mark.asyncio
@@ -156,10 +159,10 @@ async def test_fetch_failure_marks_session_opened_no_retry(mock_async_clients) -
     turns. The catalog gate (``_catalog_fetched_sessions``) is independent
     of ``push()``'s fast-context seed gate, so either lifecycle path can
     run first without suppressing the other."""
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     fetch = AsyncMock(side_effect=RuntimeError("transient"))
     mock_async_clients["retrieval"].get_context_pack_list = fetch
-    provider = adapter.instructions_provider(base="BASE", session_id="conv-1")
+    provider = adapter.instructions_provider(base="BASE", session_id="conv-1", auth=AUTH)
 
     out1 = await provider(run_context=None, agent=None)
     out2 = await provider(run_context=None, agent=None)
@@ -170,7 +173,7 @@ async def test_fetch_failure_marks_session_opened_no_retry(mock_async_clients) -
     assert fetch.await_count == 1
     assert out1 == out2 == out3
     assert out1 == f"BASE\n\n{CONTEXT_PACK_LIST_MARKER}\n{{}}"
-    assert adapter._allowed_pack_ids == set()
+    assert adapter._catalog.allowed_ids == set()
     assert "conv-1" in adapter._catalog_fetched_sessions
 
 
@@ -183,18 +186,18 @@ async def test_push_before_provider_does_not_suppress_catalog_fetch(
     independent. A prior revision shared one set, so ``push()``'s auto-seed
     would silently suppress the pack-catalog fetch on the subsequent
     ``instructions_provider`` call."""
-    adapter = OpenAIAdapter(agent_id="agent-A", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="agent-A")
     rc = mock_async_clients["retrieval"]
     rc.get_context = AsyncMock(return_value={"items": []})
     rc.get_context_pack_list = AsyncMock(return_value=PACK_CATALOG)
 
-    await adapter.push("conv-1", messages=[{"role": "user", "content": "hi"}])
-    provider = adapter.instructions_provider(base="BASE", session_id="conv-1")
+    await adapter.push("conv-1", messages=[{"role": "user", "content": "hi"}], auth=AUTH)
+    provider = adapter.instructions_provider(base="BASE", session_id="conv-1", auth=AUTH)
     out = await provider(run_context=None, agent=None)
 
     rc.get_context_pack_list.assert_awaited_once_with(agent_id="agent-A")
     assert CONTEXT_PACK_LIST_MARKER in out
-    assert adapter._allowed_pack_ids == {"PlanRules", "Claims"}
+    assert adapter._catalog.allowed_ids == {"PlanRules", "Claims"}
 
 
 @pytest.mark.asyncio
@@ -204,40 +207,25 @@ async def test_provider_before_push_does_not_suppress_fast_context_seed(
     """Regression: the reverse ordering — provider first, push second — must
     also preserve the push-side fast-context seed. The prior shared-set
     revision suppressed the seed when the provider ran first."""
-    adapter = OpenAIAdapter(agent_id="agent-A", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="agent-A")
     rc = mock_async_clients["retrieval"]
     rc.get_context_pack_list = AsyncMock(return_value=PACK_CATALOG)
     seed_payload = {"items": [{"foo": "bar"}]}
     rc.get_context = AsyncMock(return_value=seed_payload)
 
-    provider = adapter.instructions_provider(base="BASE", session_id="conv-1")
+    provider = adapter.instructions_provider(base="BASE", session_id="conv-1", auth=AUTH)
     await provider(run_context=None, agent=None)
-    await adapter.push("conv-1", messages=[{"role": "user", "content": "hi"}])
+    await adapter.push("conv-1", messages=[{"role": "user", "content": "hi"}], auth=AUTH)
 
-    assert adapter._seeded_contexts.get("conv-1") == seed_payload
+    assert list(adapter._seeded_contexts.values()) == [seed_payload]
     assert "conv-1" in adapter._fast_context_seeded
 
 
 def test_sync_mode_raises(mock_sync_clients) -> None:
     adapter = OpenAIAdapter(
-        agent_id="a", owner_id="u@test", use_async=False, **CREDS,
-    )
+        agent_id="a", use_async=False)
     with pytest.raises(RuntimeError, match="use_async=True"):
-        adapter.instructions_provider(base="B", session_id="conv-1")
-
-
-# ─── Session↔owner binding ────────────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_owner_mismatch_raises_at_provider_construction(mock_async_clients) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="first@test", **CREDS)
-    # First call pins session↔first@test.
-    adapter.instructions_provider(base="B", session_id="conv-1")
-    # Second call with a different owner for the same session must raise.
-    with pytest.raises(ValueError):
-        adapter.instructions_provider(
-            base="B", session_id="conv-1", owner_id="second@test",
-        )
+        adapter.instructions_provider(base="B", session_id="conv-1", auth=AUTH)
 
 
 # ─── Pack version surfacing ──────────────────────────
@@ -248,7 +236,7 @@ async def test_catalog_block_surfaces_pack_versions(mock_async_clients) -> None:
     ``[Available context packs]`` JSON block so the LLM can pass it as
     ``context_pack_version`` on a get_context_pack call. Packs without a
     version stay version-less in the block (not every env reports it yet)."""
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     mock_async_clients["retrieval"].get_context_pack_list = AsyncMock(
         return_value={
             "contextPacks": [
@@ -266,7 +254,7 @@ async def test_catalog_block_surfaces_pack_versions(mock_async_clients) -> None:
             ],
         },
     )
-    provider = adapter.instructions_provider(base="B", session_id="conv-1")
+    provider = adapter.instructions_provider(base="B", session_id="conv-1", auth=AUTH)
 
     out = await provider(run_context=None, agent=None)
 
@@ -284,11 +272,11 @@ async def test_catalog_block_surfaces_pack_versions(mock_async_clients) -> None:
 
 @pytest.mark.asyncio
 async def test_injects_server_instruction_between_base_and_catalog(mock_async_clients) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     retrieval = mock_async_clients["retrieval"]
     retrieval.get_system_prompt = AsyncMock(return_value="SERVER INSTR")
     retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
-    provider = adapter.instructions_provider(base="BASE", session_id="conv-1")
+    provider = adapter.instructions_provider(base="BASE", session_id="conv-1", auth=AUTH)
 
     out = await provider(run_context=None, agent=None)
     assert out.startswith(f"BASE\n\nSERVER INSTR\n\n{CONTEXT_PACK_LIST_MARKER}\n{{\"PlanRules\"")
@@ -299,9 +287,9 @@ async def test_injects_server_instruction_between_base_and_catalog(mock_async_cl
 
 @pytest.mark.asyncio
 async def test_instruction_without_base(mock_async_clients) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     mock_async_clients["retrieval"].get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
-    provider = adapter.instructions_provider(base="", session_id="conv-1")
+    provider = adapter.instructions_provider(base="", session_id="conv-1", auth=AUTH)
 
     out = await provider(run_context=None, agent=None)
     assert out.startswith(CONTEXT_PACK_INSTRUCTION)
@@ -310,12 +298,12 @@ async def test_instruction_without_base(mock_async_clients) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("already_there", ["server", "bundled"])
 async def test_skips_instruction_already_in_base(mock_async_clients, already_there) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u@test", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     mock_async_clients["retrieval"].get_system_prompt = AsyncMock(return_value="SERVER INSTR")
     mock_async_clients["retrieval"].get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
     text = "SERVER INSTR" if already_there == "server" else CONTEXT_PACK_INSTRUCTION
     base = f"{text}\n\nMY PROMPT"
-    provider = adapter.instructions_provider(base=base, session_id="conv-1")
+    provider = adapter.instructions_provider(base=base, session_id="conv-1", auth=AUTH)
 
     out = await provider(run_context=None, agent=None)
     assert out.startswith(f"{base}\n\n{CONTEXT_PACK_LIST_MARKER}\n")

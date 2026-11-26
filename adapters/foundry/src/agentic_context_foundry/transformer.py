@@ -7,8 +7,9 @@
 One Content → at most one Record; unknown types are skipped. Categorization:
 
 - ``user_message``/ ``agent_response`` → Message (user input to ``agent.run``).
-- ``agent_reasoning`` → Trace (``text_reasoning`` or intermediate LLM text
-  when tools follow).
+- ``agent_reasoning`` → Trace (``text_reasoning``, or assistant text in a
+  message that also calls a tool: "Let me look that up…"). Only the final
+  reply, with no tool call, is an ``agent_response``.
 - ``tool_call`` / ``tool_result`` → Trace (function name + args`).
   ``_tool_names`` remembers the call so the result can reuse
   the tool name when MAF does not surface one.
@@ -37,8 +38,10 @@ class RecordTransformer:
     ) -> list[Record]:
         role = role_of(getattr(message, "role", None))
         message_id = getattr(message, "message_id", None)
+        contents = getattr(message, "contents", None) or []
+        tool_step = role == "assistant" and any(is_tool_call(c) for c in contents)
         records: list[Record] = []
-        for offset, content in enumerate(getattr(message, "contents", None) or []):
+        for offset, content in enumerate(contents):
             event_id = f"{message_id}-{index}" if message_id else f"msg-{session_id}-{index}"
             if offset:
                 event_id = f"{event_id}-{offset}"
@@ -48,6 +51,7 @@ class RecordTransformer:
                 session_id=session_id,
                 interaction_id=interaction_id,
                 event_id=event_id,
+                tool_step=tool_step,
             )
             if record is not None:
                 records.append(record)
@@ -96,7 +100,9 @@ class RecordTransformer:
         session_id: str,
         interaction_id: str,
         event_id: str,
+        tool_step: bool = False,
     ) -> Record | None:
+        """``tool_step``: the message also calls a tool, so its text is reasoning."""
         kind = getattr(content, "type", None) or ""
         match kind:
             case "text":
@@ -112,6 +118,10 @@ class RecordTransformer:
                         content=text,
                         category="Message",
                         interaction_id=interaction_id,
+                    )
+                if role == "assistant" and tool_step:
+                    return self.agent_reasoning(
+                        text, session_id, interaction_id, event_id=event_id,
                     )
                 if role == "assistant":
                     return self.agent_response(
@@ -247,6 +257,14 @@ class RecordTransformer:
             variable=variable,
             timestamp=datetime.now(timezone.utc),
         )
+
+def is_tool_call(content: Any) -> bool:
+    """True for content that calls a tool: a ``function_call``, a hosted
+    ``*_tool_call`` (MCP, code interpreter, search, shell, computer, image
+    generation), or a ``function_approval_request`` for one."""
+    kind = getattr(content, "type", None) or ""
+    return kind in ("function_call", "function_approval_request") or kind.endswith("_tool_call")
+
 
 def stream_tool_args_ready(value: Any) -> bool:
     """True when a streamed function_call fragment has a complete arguments payload.

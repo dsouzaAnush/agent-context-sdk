@@ -12,19 +12,10 @@ ToolMessage → tool_result. All snapshot records share a single interaction_id.
 from __future__ import annotations
 
 import json
-import pickle  # nosec — round-trips test-owned StateSnapshot in tmp_path only
-import re
 from typing import Annotated, TypedDict
-from unittest.mock import MagicMock
 
 import pytest
-import responses
-from agentic_context import (
-    AsyncSessionManager,
-    IngestionClient,
-    ContextSource,
-    SessionManager,
-)
+from agentic_context import ContextSource
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import StateGraph
@@ -32,7 +23,8 @@ from langgraph.graph.message import add_messages
 
 from agentic_context_langgraph import LangGraphAdapter
 
-from .conftest import BASE_URL, _build_graph_with_tool
+from ._auth import AUTH
+from .conftest import _build_graph_with_tool
 
 
 class _State(TypedDict):
@@ -54,15 +46,6 @@ def _stub_graph_with_messages(messages: list[BaseMessage]):
     return compiled
 
 
-def _new_async_mgr_mock():
-    """A MagicMock that quacks like AsyncSessionManager for isinstance checks."""
-    return MagicMock(spec=AsyncSessionManager)
-
-
-def _new_sync_mgr_mock():
-    return MagicMock(spec=SessionManager)
-
-
 # ─── Per-message-type dispatch ────────────────────────────────────
 
 
@@ -72,7 +55,7 @@ def _new_sync_mgr_mock():
         (
             HumanMessage(content="hi", id="hu-1"),
             "user_message",
-            {"category": "Message", "content": "hi", "participant_id": "user"},
+            {"category": "Message", "content": "hi", "participant_id": None},
             {},
         ),
         (
@@ -98,7 +81,6 @@ def test_snapshot_single_message_emits_one_record(message, event_type, expected,
     g = _stub_graph_with_messages([message])
     adapter = LangGraphAdapter(
         agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
         graph=g,
     )
     records = adapter.snapshot("ses-1")
@@ -121,7 +103,6 @@ def test_snapshot_ai_with_content_and_tool_calls_emits_reasoning_then_tool_call(
     ])
     adapter = LangGraphAdapter(
         agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
         graph=g,
     )
     records = adapter.snapshot("ses-1")
@@ -151,7 +132,6 @@ def test_snapshot_ai_empty_content_with_tool_calls_no_reasoning():
     ])
     adapter = LangGraphAdapter(
         agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
         graph=g,
     )
     records = adapter.snapshot("ses-1")
@@ -168,7 +148,6 @@ def test_snapshot_full_turn_five_records():
 
     adapter = LangGraphAdapter(
         agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
         graph=g,
     )
     records = adapter.snapshot("ses-1")
@@ -181,9 +160,8 @@ def test_snapshot_full_turn_five_records():
 
 
 def test_snapshot_participant_id_multi_agent_contract():
-    """All agent-side records carry ``agent_id``; user records carry the owner.
-
-    The mocked manager exposes no ``owner_id``, so user records fall back to ``"user"``.
+    """All agent-side records carry ``agent_id``; user records carry no
+    participant (a snapshot has no owner — :meth:`ingest` fills it in).
 
     Regression guard for the multi-agent wiring: customers deploy one
     ``LangGraphAdapter`` per sub-agent so Beacon can distinguish them by
@@ -197,7 +175,6 @@ def test_snapshot_participant_id_multi_agent_contract():
 
     adapter = LangGraphAdapter(
         agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
         graph=g,
     )
     records = adapter.snapshot("ses-1")
@@ -215,8 +192,8 @@ def test_snapshot_participant_id_multi_agent_contract():
 
     for r in records:
         if r.event_type == "user_message":
-            assert r.participant_id == "user", (
-                f"user_message participant_id={r.participant_id!r}, expected 'user'"
+            assert r.participant_id is None, (
+                f"user_message participant_id={r.participant_id!r}, expected None"
             )
         else:
             assert r.participant_id == "bot", (
@@ -225,100 +202,51 @@ def test_snapshot_participant_id_multi_agent_contract():
             )
 
 
-def test_snapshot_user_record_uses_injected_manager_owner():
-    """With a real injected SessionManager, user records carry the manager's
-    ``owner_id`` so Beacon marks them role="owner" in that owner's conversation."""
+def test_snapshot_user_record_has_no_participant_even_after_a_turn():
+    """snapshot() takes no auth, so it never guesses an owner — not even the
+    one a previous call drove the session for."""
     g = _stub_graph_with_messages([HumanMessage(content="hi", id="hu-1")])
-    mgr = SessionManager(MagicMock(), agent_id="bot", owner_id="mgr-owner", session_id="ses-1")
-    adapter = LangGraphAdapter(agent_id="bot", session_manager=mgr, graph=g)
+    adapter = LangGraphAdapter(agent_id="bot", graph=g)
 
     (user,) = [r for r in adapter.snapshot("ses-1") if r.event_type == "user_message"]
-    assert user.participant_id == "mgr-owner"
+    assert user.participant_id is None
 
 
-def test_snapshot_pickle_path_matches_graph_path(tmp_path):
+async def test_snapshot_then_ingest_posts_user_entries_as_the_owner(respx_routes):
+    """ingest() sends snapshot user records with participantId == the auth's
+    owner == conversationOwnerId (so Beacon marks them role="owner"); agent
+    records and an explicit user participant are kept."""
+    from datetime import datetime, timezone
+
+    from agentic_context import Record
+
+    from ._auth import as_owner
+
     g = _build_graph_with_tool(tool_output="ok")
-    cfg = {"configurable": {"thread_id": "ses-1"}}
-    g.invoke({"messages": [HumanMessage(content="go", id="hu-1")]}, cfg)
-
-    state = g.get_state(cfg)
-    pkl = tmp_path / "ses-1.pkl"
-    with pkl.open("wb") as f:
-        pickle.dump(state, f)
-
-    graph_adapter = LangGraphAdapter(
-        agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
-        graph=g,
+    g.invoke({"messages": [HumanMessage(content="go", id="hu-1")]},
+             {"configurable": {"thread_id": "ses-1"}})
+    explicit = Record(
+        event_id="e-x", session_id="ses-1", agent_id="bot", event_type="user_message",
+        participant_id="someone-else", content="relayed",
+        timestamp=datetime.now(timezone.utc),
     )
-    pickle_adapter = LangGraphAdapter(
-        agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
-        pickle_path=pkl,
-        allow_pickle=True,
-    )
-    graph_records = [(r.event_type, r.content) for r in graph_adapter.snapshot("ses-1")]
-    pickle_records = [(r.event_type, r.content) for r in pickle_adapter.snapshot("ses-1")]
-    assert graph_records == pickle_records
-    assert ("user_message", "go") in pickle_records
+
+    async with LangGraphAdapter(agent_id="bot", graph=g) as adapter:
+        records = adapter.snapshot("ses-1")
+        await adapter.ingest([*records, explicit], auth=as_owner("user-9"))
+
+    body = json.loads(respx_routes["add_entries"].calls.last.request.content)
+    assert body["conversationOwnerId"] == "user-9"
+    by_content = {e.get("content"): e for e in body["entries"]}
+    assert by_content["go"]["participantId"] == "user-9"
+    assert by_content["relayed"]["participantId"] == "someone-else"
+    assert {e["participantId"] for e in body["entries"]
+            if e.get("content") not in ("go", "relayed")} == {"bot"}
 
 
-def test_snapshot_pickle_without_allow_pickle_raises(tmp_path):
-    """allow_pickle is enforced lazily: construction succeeds, but snapshot()
-    refuses to load the pickle until the risk is acknowledged."""
-    g = _stub_graph_with_messages([HumanMessage(content="hi", id="hu-1")])
-    pkl = tmp_path / "ses-1.pkl"
-    with pkl.open("wb") as f:
-        pickle.dump(g.get_state({"configurable": {"thread_id": "ses-1"}}), f)
-    adapter = LangGraphAdapter(
-        agent_id="bot", session_manager=_new_sync_mgr_mock(), pickle_path=pkl
-    )
-    with pytest.raises(ValueError, match="allow_pickle=True"):
-        adapter.snapshot("ses-1")
-
-
-def test_snapshot_constructor_xor_enforced(tmp_path):
-    pkl = tmp_path / "anything.pkl"
-    g = _stub_graph_with_messages([HumanMessage(content="hi", id="hu-1")])
-    mgr = _new_sync_mgr_mock()
-    with pytest.raises(ValueError):
-        LangGraphAdapter(agent_id="bot", session_manager=mgr, graph=g, pickle_path=pkl)
-    with pytest.raises(ValueError):
-        LangGraphAdapter(agent_id="bot", session_manager=mgr)
-
-
-async def test_snapshot_pickle_mode_rejects_stream_call(tmp_path):
-    g = _stub_graph_with_messages([HumanMessage(content="hi", id="hu-1")])
-    cfg = {"configurable": {"thread_id": "ses-1"}}
-    state = g.get_state(cfg)
-    pkl = tmp_path / "ses-1.pkl"
-    with pkl.open("wb") as f:
-        pickle.dump(state, f)
-    adapter = LangGraphAdapter(
-        agent_id="bot",
-        session_manager=_new_async_mgr_mock(),
-        pickle_path=pkl,
-    )
-    with pytest.raises(ValueError):
-        async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1"):
-            pass
-
-
-def test_snapshot_mode_property(tmp_path):
-    g = _stub_graph_with_messages([HumanMessage(content="hi", id="hu-1")])
-    cfg = {"configurable": {"thread_id": "ses-1"}}
-    state = g.get_state(cfg)
-    pkl = tmp_path / "ses-1.pkl"
-    with pkl.open("wb") as f:
-        pickle.dump(state, f)
-    stream_adapter = LangGraphAdapter(
-        agent_id="bot", session_manager=_new_sync_mgr_mock(), graph=g
-    )
-    snap_adapter = LangGraphAdapter(
-        agent_id="bot", session_manager=_new_sync_mgr_mock(), pickle_path=pkl
-    )
-    assert stream_adapter.mode == "stream"
-    assert snap_adapter.mode == "snapshot"
+def test_snapshot_graph_is_required():
+    with pytest.raises(ValueError, match="requires graph="):
+        LangGraphAdapter(agent_id="bot")
 
 
 def test_snapshot_reasoning_classifier_override_makes_text_a_reply():
@@ -331,7 +259,6 @@ def test_snapshot_reasoning_classifier_override_makes_text_a_reply():
     ])
     adapter = LangGraphAdapter(
         agent_id="bot",
-        session_manager=_new_sync_mgr_mock(),
         graph=g,
         reasoning_classifier=lambda msg: "reply",
     )
@@ -345,7 +272,7 @@ def test_snapshot_reasoning_classifier_override_makes_text_a_reply():
 def test_snapshot_satisfies_contextsource_protocol():
     g = _stub_graph_with_messages([HumanMessage(content="hi", id="hu-1")])
     adapter = LangGraphAdapter(
-        agent_id="bot", session_manager=_new_sync_mgr_mock(), graph=g
+        agent_id="bot", graph=g
     )
     assert isinstance(adapter, ContextSource)
 
@@ -353,58 +280,26 @@ def test_snapshot_satisfies_contextsource_protocol():
 # ─── End-to-end ───────────────────────────────────────────────────
 
 
-@responses.activate
-def test_snapshot_end_to_end_posts_lifecycle_endpoints():
-    """Sync IngestionClient + SessionManager: snapshot → ingest → close hits the lifecycle endpoints (no close_session under unified model)."""
-    conv = responses.add(responses.POST, re.compile(rf"{BASE_URL}/api/v1/agentic/conversations$"), json={})
-    sess = responses.add(
-        responses.POST,
-        re.compile(rf"{BASE_URL}/api/v1/agentic/conversations/[^/]+/sessions$"),
-        json={},
-    )
-    parts = responses.add(
-        responses.POST,
-        re.compile(rf"{BASE_URL}/api/v1/agentic/conversations/[^/]+/sessions/[^/]+/participants$"),
-        json={},
-    )
-    entries = responses.add(
-        responses.POST,
-        re.compile(rf"{BASE_URL}/api/v1/agentic/conversations/[^/]+/entries$"),
-        json={"accepted": 1, "rejected": 0, "errors": []},
-    )
-    close = responses.add(
-        responses.POST,
-        re.compile(rf"{BASE_URL}/api/v1/agentic/conversations/[^/]+/sessions/[^/]+/close$"),
-        json={},
-    )
-
+async def test_snapshot_end_to_end_posts_lifecycle_endpoints(respx_routes):
+    """snapshot → ingest → close hits the lifecycle endpoints once each (no close_session)."""
     g = _build_graph_with_tool(tool_output="ok")
     cfg = {"configurable": {"thread_id": "ses-1"}}
     g.invoke({"messages": [HumanMessage(content="go", id="hu-1")]}, cfg)
 
-    with IngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = SessionManager(
-            client, agent_id="bot", owner_id="user-1", session_id="ses-1"
-        )
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=g
-        )
+    async with LangGraphAdapter(
+        agent_id="bot", graph=g
+    ) as adapter:
         records = adapter.snapshot("ses-1")
-        adapter.ingest(records)
-        adapter.close()
+        await adapter.ingest(records, auth=AUTH)
 
-    assert conv.call_count == 1
-    assert sess.call_count == 1
-    assert parts.call_count == 1
-    assert entries.call_count == 1
+    assert respx_routes["create_conv"].call_count == 1
+    assert respx_routes["create_sess"].call_count == 1
+    assert respx_routes["add_participants"].call_count == 1
+    assert respx_routes["add_entries"].call_count == 1
     # Unified model: close() is local-only, no close_session POST to Beacon.
-    assert close.call_count == 0
+    assert respx_routes["close_sess"].call_count == 0
 
-    entries_call = next(
-        c for c in responses.calls if c.request.url.endswith("/entries")
-    )
-    body = json.loads(entries_call.request.body)
-    assert "entries" in body
+    body = json.loads(respx_routes["add_entries"].calls.last.request.content)
     posted_entries = body["entries"]
     assert all("category" in e for e in posted_entries)
     assert all("type" in e for e in posted_entries)
@@ -431,7 +326,7 @@ def test_tool_call_event_id_does_not_use_framework_tc_id():
             id="ai-1",
         )
     ])
-    a = LangGraphAdapter(agent_id="bot", session_manager=_new_sync_mgr_mock(), graph=g)
+    a = LangGraphAdapter(agent_id="bot", graph=g)
     rec = next(r for r in a.snapshot("ses-1") if r.event_type == "tool_call")
     # Even though tc['id']="call_xyz", the event_id must NOT be that value.
     assert rec.event_id != "call_xyz"
@@ -454,7 +349,7 @@ def test_snapshot_tool_result_output_text_matches_streaming(content, expected):
         [ToolMessage(content=content, tool_call_id="tc-1", name="lookup")]
     )
     adapter = LangGraphAdapter(
-        agent_id="bot", session_manager=_new_sync_mgr_mock(), graph=g
+        agent_id="bot", graph=g
     )
     (record,) = [r for r in adapter.snapshot("ses-1") if r.event_type == "tool_result"]
     assert record.variable["OutputValueText"] == expected

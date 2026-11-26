@@ -76,10 +76,10 @@ Put these variables in `examples/ace_agent.env`, or in your shell; shell values 
 
 | Mode | Needs | Notes |
 |---|---|---|
-| `ent`: service-account JWT | `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT`, `BEACON_OWNER_ID` | Default when `SF_PRIVATE_KEY_PATH` is set |
-| `emp`: logged-in user | A cached refresh token in `~/.cache/agentic_context_demos/` | Default otherwise. Run any `examples/` demo once to log in; the smoke run never opens a browser. `BEACON_OWNER_ID` is optional and defaults to the logged-in user. |
+| `ent`: service-account JWT | `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT`, `BEACON_OWNER_ID` | Default when `SF_PRIVATE_KEY_PATH` is set. Each call gets `ContextAuth(aid=BEACON_AGENT_ID, xid=BEACON_OWNER_ID)`, so the owner is `BEACON_OWNER_ID`. |
+| `emp`: logged-in user | A cached refresh token in `~/.cache/agentic_context_demos/` | Default otherwise. Run any `examples/` demo once to log in; the smoke run never opens a browser. The owner is always the logged-in user (`BEACON_OWNER_ID` is ignored); each call gets the user's `UserContextAuth`. |
 
-If a variable is missing, the live tests skip and say which one. Any other `SMOKE_AUTH` value is an error.
+In both modes every adapter is built without credentials and the auth is passed per call (`auth=`, or `bind_auth(session_id, auth)` on ADK and Foundry). If a variable is missing, the live tests skip and say which one. Any other `SMOKE_AUTH` value is an error.
 
 ## Adding an adapter
 

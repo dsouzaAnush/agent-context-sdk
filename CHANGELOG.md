@@ -3,6 +3,99 @@
 All notable changes to `agent-context-sdk` (formerly `agentic-context`) are documented here. This project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed — one adapter, per-call auth for every user (breaking)
+- **No credentials on any adapter constructor.** Claude, OpenAI, LangGraph,
+  Foundry and Google ADK are built from agent settings only, e.g.
+  `ClaudeAdapter(agent_id="my-agent")`. Building an adapter opens no
+  connection.
+- **Every Beacon call takes a per-call `auth=`**: a `UserContextAuth`, a
+  `ContextAuth` or an `ApiKeyAuth`. A call without one raises `ValueError`
+  ("auth= is required"); a wrong type raises too. The one exception is
+  `get_context_pack_instruction()`, which falls back to the bundled
+  instruction text.
+- **`ContextAuth(..., aid=, xid=)`** and **`ApiKeyAuth(api_key, aid=, xid=)`**
+  now represent one end user: `aid` and `xid` are required, and the owner is
+  the `xid` (an `owner_id=` passed too is ignored). The SDK does not compare
+  `aid` with the adapter's `agent_id`; Beacon does.
+- **`UserContextAuth` requires `aid=`.** The owner is `auth.user_id`; an
+  `owner_id=` passed too must match it exactly or the call raises.
+- **Shared login:** `ContextAuth`s with the same service-account credentials
+  share the JWT → core-token login and its refresh; the per-user exchange
+  (with `aid`/`xid`) stays per auth. A cached login rejected by the per-user
+  exchange (400/401/403) is retried with a fresh login at most once per
+  credential set every 30 s, so one misconfigured user can't exhaust the
+  login rate limit. `ApiKeyAuth`s with the same key share one secret-server
+  fetch.
+- **Google ADK and Foundry** bind a user to a session with
+  `await adapter.bind_auth(session_id, auth)`, because framework callbacks
+  only see the session id. Foundry's `run` / `stream(auth=)` bind for you.
+- **One session, one owner.** A session belongs to the owner of its first
+  call; another owner on it raises `ValueError` before anything is sent. The
+  same owner with a new auth (re-sign-in) keeps the session.
+  `end_session(session_id)` frees the id.
+- **The app owns the lifecycle.** `release(auth)` closes that user's
+  connection and is final: the auth, and hooks or tools built with it, raise
+  `RuntimeError` afterwards. `end_session` is local cleanup and never closes
+  an auth. `close()` at shutdown. The SDK does no eviction.
+- **Session fallback:** a call with `session_id=None` (Claude, OpenAI, ADK)
+  uses the calling owner's own last-*written* session, never another owner's.
+  A write with no session and no earlier write raises `ValueError`.
+- **User records** carry `participantId` = the owner, so Beacon marks them
+  `role="owner"`. LangGraph `snapshot()` leaves the participant empty and
+  `ingest(records, auth=)` fills in that auth's owner.
+- The context-pack catalog is per agent: one adapter-wide catalog shared by
+  every user.
+- All users of an adapter send through one shared cookie-free HTTP client;
+  the token and owner are set per request. `http_observer` events (ADK,
+  Claude) carry an `ownerId` field.
+- Released auths are refused when building hooks, tools or instructions
+  providers; anything already built stops quietly (tools return
+  `not_ready`).
+- `release(auth)` during a turn: LangGraph, OpenAI and ADK post what the turn
+  captured so far; Foundry delivers the whole turn; Claude reads the
+  transcript at `Stop`, so a turn released before `Stop` is not sent.
+- Foundry: `snapshot(session_id, auth=)` requires `auth=` and refuses another
+  owner's session; a second concurrent turn on one session raises.
+- LangGraph: `_SHARED_POLICY_STATE` is keyed by tenant as well as owner,
+  agent and session. The recall and pack tools only work inside `stream()`.
+- `close_sync()` on an async adapter raises `RuntimeError` (it used to leak
+  the clients).
+- `AgentContextClient.authenticate` (preview) takes the owner from `xid`,
+  then `user_id` (an `owner_id=` must match), then `owner_id`.
+- LangGraph: `release(auth)` keeps its sessions' owners (only `end_session`
+  frees a session id for another owner), as in the other adapters.
+- LangGraph and Foundry interaction ids are `turn-<session_id>-<uuid>`, unique
+  per turn (was a per-session counter that restarted at `-0` after
+  `end_session`/`release`, grouping a resumed session's turns with earlier ones).
+- ADK: the first `bind_auth` drops records buffered while the session had no
+  auth, instead of posting them under the auth being bound.
+
+### Removed
+- Adapter constructor credentials and owners: `owner_id=`, `auth=`,
+  `api_key=`, `base_url=`, the inline credentials (`private_key=`,
+  `consumer_key=`, `subject=`, `login_url=`), `secrets_api_key=` /
+  `secrets_url=` / `agent_api_key=` / `secret_server_url=`, and the default
+  connection. Passing any of them raises `TypeError`.
+- LangGraph: `user_participant_id=`, the `CDP_TOKEN` / `CDP_BASE_URL`
+  environment fallbacks (`CDP_DATASPACE` stays), and the deferred
+  `ApiKeyAuth` agent-id path (`agent_id` is always required).
+- Google ADK: `set_owner()`, `make_start_session_tool()`, `apply(owner_id=)`
+  and the sync model callbacks.
+- Claude, OpenAI: the `adapter.session_id` property (it wasn't scoped to an
+  owner).
+- LangGraph: the `session_manager=` and `retrieval_client=` constructor
+  kwargs, and the option to load a saved checkpoint file (its path and
+  allow-flag kwargs). The `mode` and `is_self_driving` properties are gone
+  too: there is only one way to build the adapter. For an end-of-session
+  snapshot, call
+  `records = adapter.snapshot(sid)` and then
+  `await adapter.ingest(records, auth=...)`.
+- Google ADK: the `session_manager=` and `retrieval_client=` constructor
+  kwargs, together with the `agent_participant_variable` +
+  `session_manager` conflict check.
+
 ## [0.7.0]
 
 ### Changed — packaging

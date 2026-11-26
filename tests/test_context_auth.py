@@ -5,6 +5,7 @@
 """Unit tests for ContextAuth — mocks both HTTP legs, no real credentials needed."""
 from __future__ import annotations
 
+import asyncio
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,6 +42,8 @@ def _make_auth(**kwargs) -> ContextAuth:
         "consumer_key": FAKE_CONSUMER_KEY,
         "subject": FAKE_SUBJECT,
         "login_url": FAKE_LOGIN_URL,
+        "aid": "agent-1",
+        "xid": "xid-1",
     }
     defaults.update(kwargs)
     return ContextAuth(**defaults)
@@ -522,7 +525,7 @@ def test_api_key_constructs_without_creds(monkeypatch, url_kwarg, env_url):
     if env_url is not None:
         monkeypatch.setenv(FAKE_SECRET_ENV, env_url)
     kwargs = {} if url_kwarg is None else {"secret_server_url": url_kwarg}
-    auth = ApiKeyAuth(FAKE_API_KEY, **kwargs)
+    auth = ApiKeyAuth(FAKE_API_KEY, aid="agent-1", xid="xid-1", **kwargs)
     assert auth._api_key == FAKE_API_KEY
     assert auth._secret_server_url == FAKE_SECRETS_URL
     # inner ContextAuth is not built until the first token fetch
@@ -533,7 +536,7 @@ def test_api_key_constructs_without_creds(monkeypatch, url_kwarg, env_url):
 def test_api_key_requires_non_empty_key():
     """An empty api_key is rejected at construction — no silent broken auth."""
     with pytest.raises(ValueError, match="non-empty api_key"):
-        ApiKeyAuth("")
+        ApiKeyAuth("", aid="agent-1", xid="xid-1")
 
 
 def test_context_auth_still_requires_full_creds():
@@ -553,7 +556,7 @@ async def test_api_key_no_default_host_fails_closed(monkeypatch, is_async):
     before any I/O.
     """
     monkeypatch.delenv(FAKE_SECRET_ENV, raising=False)
-    auth = ApiKeyAuth(FAKE_API_KEY)  # no url, no env
+    auth = ApiKeyAuth(FAKE_API_KEY, aid="agent-1", xid="xid-1")  # no url, no env
     assert auth._secret_server_url == ""
     with pytest.raises(ValueError, match="secret_server_url"):
         await _call(auth, is_async, "token")
@@ -571,7 +574,7 @@ async def test_api_key_fetch_downloads_bundle_then_exchanges(monkeypatch, respx_
     )
     _mock_two_leg(respx_mock)
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     token, base_url = await _call(auth, is_async, "token")
 
     assert token == FAKE_CDP_TOKEN
@@ -592,7 +595,7 @@ def test_api_key_sends_x_api_key_header(monkeypatch, respx_mock):
     )
     _mock_two_leg(respx_mock)
 
-    ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL).get_token()
+    ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1").get_token()
 
     assert route.called
     assert route.calls.last.request.headers["x-api-key"] == FAKE_API_KEY
@@ -606,7 +609,7 @@ def test_api_key_bundle_downloaded_once_across_refreshes(monkeypatch, respx_mock
     )
     _mock_two_leg(respx_mock)
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     auth.get_token()
     auth.invalidate()   # force a token refetch on the inner
     auth.get_token()
@@ -622,7 +625,7 @@ def test_api_key_get_core_creds_delegates(monkeypatch, respx_mock):
     )
     _mock_two_leg(respx_mock)
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     core_token, instance_url = auth.get_core_creds()
     assert core_token == FAKE_CORE_TOKEN
     assert instance_url == "https://core.test.salesforce.com"
@@ -637,7 +640,7 @@ def test_api_key_falls_back_to_aud_when_no_login_url(monkeypatch, respx_mock):
     )
     _mock_two_leg(respx_mock)
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     auth.get_token()
     assert auth._inner._login_url == FAKE_LOGIN_URL  # from aud
 
@@ -659,7 +662,7 @@ def test_api_key_bad_bundle_raises_clean_error(monkeypatch, respx_mock, bundle, 
         return_value=httpx.Response(200, json=bundle)
     )
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     with pytest.raises(ValueError, match=match):
         auth.get_token()
 
@@ -671,7 +674,7 @@ def test_api_key_rejects_non_https_secret_url(monkeypatch, respx_mock):
     route = respx_mock.get("http://secrets.example.com/api/secret").mock(
         return_value=httpx.Response(200, json=FAKE_BUNDLE)
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url="http://secrets.example.com")
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url="http://secrets.example.com", aid="agent-1", xid="xid-1")
     with pytest.raises(ValueError, match="https"):
         auth.get_token()
     assert not route.called
@@ -694,7 +697,7 @@ def test_api_key_agent_id_from_bundle(monkeypatch, respx_mock, bundle_agent_id, 
     )
     _mock_two_leg(respx_mock)
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     assert auth.agent_id == ""          # empty before resolution
     auth.get_token()
     assert auth.agent_id == expected
@@ -710,7 +713,7 @@ def test_api_key_attach_before_resolution_is_replayed(monkeypatch, respx_mock):
     )
     _mock_two_leg(respx_mock)
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     client = MagicMock()
     client.api_key = "old"
     auth.attach(client)                 # buffered — inner not built yet
@@ -724,7 +727,7 @@ def test_api_key_attach_before_resolution_is_replayed(monkeypatch, respx_mock):
 
 def test_api_key_invalidate_before_resolution_is_noop():
     """invalidate() before the inner exists is a harmless no-op."""
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     auth.invalidate()   # must not raise
     assert auth._inner is None
 
@@ -741,7 +744,7 @@ def test_api_key_attach_serializes_against_build_lock():
     """
     import threading
 
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     client = MagicMock()
     done = threading.Event()
 
@@ -780,7 +783,7 @@ def test_api_key_rejects_non_salesforce_login_host(monkeypatch, respx_mock, evil
     leg = respx_mock.post(f"https://{evil_host}/services/oauth2/token").mock(
         return_value=httpx.Response(200, json={"access_token": "x", "instance_url": "https://x"})
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     with pytest.raises(ValueError, match="allowlist"):
         auth.get_token()
     assert not leg.called
@@ -804,7 +807,7 @@ def test_api_key_rejects_trailing_newline_login_host(monkeypatch, respx_mock):
     respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
         return_value=httpx.Response(200, json=bundle)
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     with pytest.raises(ValueError, match="allowlist"):
         auth.get_token()
 
@@ -832,7 +835,7 @@ def test_api_key_allows_real_salesforce_login_hosts(monkeypatch, respx_mock, goo
             "access_token": FAKE_CDP_TOKEN, "instance_url": FAKE_INSTANCE_URL,
         })
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
     token, _ = auth.get_token()
     assert token == FAKE_CDP_TOKEN
     assert auth._inner._login_url == good_host
@@ -850,7 +853,7 @@ def test_api_key_success_emits_structured_audit_log(monkeypatch, respx_mock, cap
     _mock_two_leg(respx_mock)
 
     with caplog.at_level(_logging.INFO, logger="agentic_context.auth"):
-        ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL).get_token()
+        ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1").get_token()
 
     rec = next(r for r in caplog.records if "credential bundle loaded" in r.getMessage())
     assert rec.outcome == "success"
@@ -868,7 +871,7 @@ def test_api_key_download_failure_emits_audit_log(monkeypatch, respx_mock, caplo
     respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
         return_value=httpx.Response(403, json={"error": "forbidden"})
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
 
     with caplog.at_level(_logging.WARNING, logger="agentic_context.auth"):
         with pytest.raises(httpx.HTTPStatusError):
@@ -895,7 +898,7 @@ def test_api_key_ssrf_rejection_emits_audit_log(monkeypatch, respx_mock, caplog)
     respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
         return_value=httpx.Response(200, json=bundle)
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
 
     with caplog.at_level(_logging.WARNING, logger="agentic_context.auth"):
         with pytest.raises(ValueError, match="allowlist"):
@@ -917,7 +920,7 @@ def test_api_key_malformed_bundle_emits_rejected_audit_log(monkeypatch, respx_mo
     respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
         return_value=httpx.Response(200, json={"secret": {"loginUrl": FAKE_LOGIN_URL}})  # no key/consumer/subject
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
 
     with caplog.at_level(_logging.WARNING, logger="agentic_context.auth"):
         with pytest.raises(ValueError, match="incomplete"):
@@ -942,7 +945,7 @@ def test_api_key_retryable_status_logs_failure_only_once_at_terminal(monkeypatch
     route = respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
         return_value=httpx.Response(503, json={"error": "unavailable"})
     )
-    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL)
+    auth = ApiKeyAuth(FAKE_API_KEY, secret_server_url=FAKE_SECRETS_URL, aid="agent-1", xid="xid-1")
 
     with caplog.at_level(_logging.WARNING, logger="agentic_context.auth"):
         with pytest.raises(httpx.HTTPStatusError):
@@ -997,3 +1000,190 @@ def _set_token(auth: ContextAuth, expiry: float | None = None) -> None:
         expiry if expiry is not None else time.time() + 3600,
     )
     auth._propagate(auth._token)
+
+
+# ── Shared leg 1 ──────────────────────────────────────────────────────────────
+
+LEG1_URL = f"https://{FAKE_LOGIN_URL}/services/oauth2/token"
+LEG2_URL = "https://core.test.salesforce.com/services/a360/token"
+
+
+def _leg1_ok(n: int = 0) -> httpx.Response:
+    return httpx.Response(200, json={
+        "access_token": f"{FAKE_CORE_TOKEN}-{n}",
+        "instance_url": "https://core.test.salesforce.com",
+    })
+
+
+def _leg2_echo(request: httpx.Request) -> httpx.Response:
+    form = dict(x.split("=", 1) for x in request.content.decode().split("&"))
+    if form["subject_token"].endswith("-stale"):
+        return httpx.Response(401, json={"error": "invalid_token"})
+    return httpx.Response(200, json={
+        "access_token": f"cdp-{form['xid']}-{form['subject_token']}",
+        "instance_url": FAKE_INSTANCE_URL,
+    })
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_same_credentials_share_one_login_and_exchange_leg2_per_xid(
+    monkeypatch, respx_mock, is_async,
+):
+    _mock_sign_jwt(monkeypatch)
+    leg1 = respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+    leg2 = respx_mock.post(LEG2_URL).mock(side_effect=_leg2_echo)
+
+    alice, bob = _make_auth(xid="alice"), _make_auth(xid="bob")
+    if is_async:
+        tokens = await asyncio.gather(alice.aget_token(), bob.aget_token())
+    else:
+        tokens = [alice.get_token(), bob.get_token()]
+
+    assert leg1.call_count == 1 and leg2.call_count == 2
+    assert [t for t, _ in tokens] == [f"cdp-alice-{FAKE_CORE_TOKEN}-0", f"cdp-bob-{FAKE_CORE_TOKEN}-0"]
+    # A ContextAuth with different credentials logs in on its own.
+    await _call(_make_auth(subject="other@example.com", xid="carol"), is_async, "token")
+    assert leg1.call_count == 2
+
+
+async def test_concurrent_async_first_calls_log_in_once(monkeypatch, respx_mock):
+    _mock_sign_jwt(monkeypatch)
+    leg1 = respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+    respx_mock.post(LEG2_URL).mock(side_effect=_leg2_echo)
+
+    auths = [_make_auth(xid=f"u{i}") for i in range(5)]
+    await asyncio.gather(*(a.aget_token() for a in auths))
+    assert leg1.call_count == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_rejected_cached_core_token_logs_in_again_once(monkeypatch, respx_mock, is_async):
+    """The org's session can end before the cached core token's reuse window does."""
+    from agentic_context import auth as auth_mod
+
+    _mock_sign_jwt(monkeypatch)
+    leg1 = respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok(1))
+    respx_mock.post(LEG2_URL).mock(side_effect=_leg2_echo)
+    key = auth_mod._leg1_key(FAKE_LOGIN_URL, FAKE_CONSUMER_KEY, FAKE_SUBJECT, FAKE_KEY_PEM)
+    auth_mod._leg1_store(key, ("core-stale", "https://core.test.salesforce.com"), 3600)
+
+    token, _ = await _call(_make_auth(xid="alice"), is_async, "token")
+
+    assert token == f"cdp-alice-{FAKE_CORE_TOKEN}-1" and leg1.call_count == 1
+    # The fresh core token replaced the stale one for everyone.
+    await _call(_make_auth(xid="bob"), is_async, "token")
+    assert leg1.call_count == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_leg2_rejection_on_a_fresh_login_is_not_retried(monkeypatch, respx_mock, is_async):
+    _mock_sign_jwt(monkeypatch)
+    leg1 = respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+    respx_mock.post(LEG2_URL).mock(return_value=httpx.Response(403, json={"error": "access_denied"}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _call(_make_auth(), is_async, "token")
+    assert leg1.call_count == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_rejected_xid_does_not_relogin_on_every_call(monkeypatch, respx_mock, is_async):
+    """A 403 for one user's aid/xid re-logs in at most once per cooldown."""
+    from agentic_context import auth as auth_mod
+
+    _mock_sign_jwt(monkeypatch)
+    leg1 = respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+
+    def leg2(request: httpx.Request) -> httpx.Response:
+        if "xid=bad" in request.content.decode():
+            return httpx.Response(403, json={"error": "access_denied"})
+        return _leg2_echo(request)
+
+    respx_mock.post(LEG2_URL).mock(side_effect=leg2)
+    await _call(_make_auth(xid="good"), is_async, "token")  # cache a core token
+    assert leg1.call_count == 1
+
+    for _ in range(5):
+        with pytest.raises(httpx.HTTPStatusError):
+            await _call(_make_auth(xid="bad"), is_async, "token")
+    assert leg1.call_count == 2  # one forced re-login, then the cooldown holds
+    # Other users keep the shared login.
+    await _call(_make_auth(xid="good2"), is_async, "token")
+    assert leg1.call_count == 2
+
+    # After the cooldown a rejection may re-login once more (real staleness).
+    now = time.time()
+    monkeypatch.setattr(auth_mod.time, "time", lambda: now + auth_mod._RELOGIN_COOLDOWN_S + 1)
+    with pytest.raises(httpx.HTTPStatusError):
+        await _call(_make_auth(xid="bad"), is_async, "token")
+    assert leg1.call_count == 3
+
+
+def test_cached_core_token_expires_after_its_reuse_window(monkeypatch, respx_mock):
+    from agentic_context import auth as auth_mod
+
+    _mock_sign_jwt(monkeypatch)
+    leg1 = respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+    respx_mock.post(LEG2_URL).mock(side_effect=_leg2_echo)
+    _make_auth(xid="alice").get_token()
+    now = time.time()
+    monkeypatch.setattr(auth_mod.time, "time", lambda: now + 3600 - auth_mod._REFRESH_BUFFER + 1)
+    _make_auth(xid="bob").get_token()
+    assert leg1.call_count == 2
+
+
+# ── Shared secret bundle ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_api_key_auths_share_the_bundle_and_leg1(monkeypatch, respx_mock, is_async):
+    _mock_sign_jwt(monkeypatch)
+    bundle = respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
+        return_value=httpx.Response(200, json=FAKE_BUNDLE)
+    )
+    leg1 = respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+    respx_mock.post(LEG2_URL).mock(side_effect=_leg2_echo)
+
+    alice = ApiKeyAuth(FAKE_API_KEY, aid="agent-1", xid="alice", secret_server_url=FAKE_SECRETS_URL)
+    bob = ApiKeyAuth(FAKE_API_KEY, aid="agent-1", xid="bob", secret_server_url=FAKE_SECRETS_URL)
+    a, _ = await _call(alice, is_async, "token")
+    b, _ = await _call(bob, is_async, "token")
+
+    assert bundle.call_count == 1 and leg1.call_count == 1
+    assert a.startswith("cdp-alice-") and b.startswith("cdp-bob-")
+    assert (alice._inner.aid, alice._inner.xid) == ("agent-1", "alice")
+
+
+async def test_concurrent_api_key_auths_fetch_the_bundle_once(monkeypatch, respx_mock):
+    _mock_sign_jwt(monkeypatch)
+    bundle = respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
+        return_value=httpx.Response(200, json=FAKE_BUNDLE)
+    )
+    respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+    respx_mock.post(LEG2_URL).mock(side_effect=_leg2_echo)
+
+    auths = [
+        ApiKeyAuth(FAKE_API_KEY, aid="agent-1", xid=f"u{i}", secret_server_url=FAKE_SECRETS_URL)
+        for i in range(5)
+    ]
+    await asyncio.gather(*(a.aget_token() for a in auths))
+    assert bundle.call_count == 1
+
+
+def test_threaded_api_key_auths_fetch_the_bundle_once(monkeypatch, respx_mock):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _mock_sign_jwt(monkeypatch)
+    bundle = respx_mock.get(f"{FAKE_SECRETS_URL}/api/secret").mock(
+        return_value=httpx.Response(200, json=FAKE_BUNDLE)
+    )
+    respx_mock.post(LEG1_URL).mock(return_value=_leg1_ok())
+    respx_mock.post(LEG2_URL).mock(side_effect=_leg2_echo)
+
+    auths = [
+        ApiKeyAuth(FAKE_API_KEY, aid="agent-1", xid=f"u{i}", secret_server_url=FAKE_SECRETS_URL)
+        for i in range(5)
+    ]
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda a: a.get_token(), auths))
+    assert bundle.call_count == 1

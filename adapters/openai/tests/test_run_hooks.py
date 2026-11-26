@@ -27,12 +27,10 @@ pytestmark = pytest.mark.skipif(
 
 from agentic_context_openai import OpenAIAdapter
 
-CREDS = {
-    "private_key": "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----",
-    "consumer_key": "3MVG.test",
-    "subject": "user@org.com",
-    "login_url": "login.salesforce.com",
-}
+from ._auth import ctx_auth, signed_in  # noqa: E402
+
+AUTH = ctx_auth("user-001")
+
 
 
 # ─── Fixtures ────────────────────────────────────────────────────
@@ -40,12 +38,8 @@ CREDS = {
 @pytest.fixture
 def mock_async_clients():
     """Patch the async clients so no network/JWT runs."""
-    with patch("agentic_context_openai.adapter.AsyncIngestionClient") as MockIng, \
-         patch("agentic_context_openai.adapter.AsyncRetrievalClient") as MockRet, \
-         patch("agentic_context_openai.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = ("test-token", "https://beacon.test")
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.AsyncIngestionClient") as MockIng, \
+         patch("agentic_context._connections.AsyncRetrievalClient") as MockRet:
         MockIng.return_value = MagicMock(close=AsyncMock())
         MockRet.return_value = MagicMock(close=AsyncMock())
         yield
@@ -54,7 +48,7 @@ def mock_async_clients():
 @pytest.fixture
 def adapter(mock_async_clients):
     """Adapter with a mocked ingest() so hooks tests inspect records easily."""
-    a = OpenAIAdapter(agent_id="agent-support", owner_id="user-001", **CREDS)
+    a = OpenAIAdapter(agent_id="agent-support")
     a.ingest = AsyncMock(return_value=None)  # type: ignore[method-assign]
     return a
 
@@ -115,7 +109,7 @@ class TestOnLlmEnd:
     )
     @pytest.mark.asyncio
     async def test_output_item_emits_record(self, adapter, item, expected) -> None:
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
 
         await hooks.on_llm_end(MagicMock(), MagicMock(), _make_response([item]))
         adapter.ingest.assert_not_awaited()  # buffered until the turn ends
@@ -135,7 +129,7 @@ class TestOnLlmEnd:
     async def test_mixed_output_emits_in_order(self, adapter) -> None:
         """Multi-item ModelResponse — reasoning, message, function_call — all
         emit in chronological (list) order."""
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         response = _make_response([
             {"type": "reasoning",
              "summary": [{"type": "summary_text", "text": "Need weather tool"}]},
@@ -148,14 +142,16 @@ class TestOnLlmEnd:
         await hooks.on_llm_end(MagicMock(), MagicMock(), response)
 
         records = await _flushed(adapter, hooks)
+        # "Looking up..." comes with the tool call, so it is reasoning too.
         assert [r.event_type for r in records] == [
-            "agent_reasoning", "agent_response", "tool_call",
+            "agent_reasoning", "agent_reasoning", "tool_call",
         ]
+        assert records[1].variable == {"OutputValueText": "Looking up..."}
 
     @pytest.mark.asyncio
     async def test_dedup_across_calls_by_item_id(self, adapter) -> None:
         """Repeated on_llm_end with overlapping item ids ingests each once."""
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         shared = {"type": "function_call", "name": "f", "call_id": "fc_1",
                   "arguments": "{}"}
         new = {"type": "function_call", "name": "g", "call_id": "fc_2",
@@ -171,7 +167,7 @@ class TestOnLlmEnd:
 
     @pytest.mark.asyncio
     async def test_empty_output_skips_ingest(self, adapter) -> None:
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         await hooks.on_llm_end(MagicMock(), MagicMock(), _make_response([]))
         await hooks.flush()
         adapter.ingest.assert_not_awaited()
@@ -180,7 +176,7 @@ class TestOnLlmEnd:
     async def test_pydantic_item_is_serialized_via_model_dump(self, adapter) -> None:
         """TResponseOutputItem is pydantic in the SDK — _normalize_item must
         call .model_dump() to feed the transformer dicts."""
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         fake_item = MagicMock()
         fake_item.model_dump.return_value = {
             "type": "message", "role": "assistant", "id": "m1",
@@ -203,7 +199,7 @@ class TestOnLlmEnd:
 class TestOnToolEnd:
     @pytest.mark.asyncio
     async def test_string_result_emits_tool_result(self, adapter) -> None:
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         # Prime _tool_names via a prior function_call so the Trace carries Name.
         await hooks.on_llm_end(MagicMock(), MagicMock(), _make_response([
             {"type": "function_call", "name": "get_weather",
@@ -236,7 +232,7 @@ class TestOnToolEnd:
     async def test_non_string_result_becomes_string(self, adapter, make_result, expected) -> None:
         """The Record.OutputValueText contract is always a str."""
         result = make_result()
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         await hooks.on_tool_end(_tool_context("fc_x"), MagicMock(),
                                  MagicMock(), result)
 
@@ -253,7 +249,7 @@ class TestOneTurnPerRun:
 
     @pytest.mark.asyncio
     async def test_tool_turn_is_one_post_with_one_interaction_id(self, adapter) -> None:
-        hooks = adapter.run_hooks("ses-1", user_input="weather in SF?")
+        hooks = adapter.run_hooks("ses-1", user_input="weather in SF?", auth=AUTH)
 
         await hooks.on_agent_start(MagicMock(), MagicMock())
         await hooks.on_llm_start(MagicMock(), MagicMock(), "sys", [])
@@ -286,6 +282,7 @@ class TestOneTurnPerRun:
     async def test_user_input_accepts_items(self, adapter) -> None:
         hooks = adapter.run_hooks(
             "ses-1", user_input=[{"role": "user", "content": "hi"}],
+            auth=AUTH,
         )
         (rec,) = await _flushed(adapter, hooks)
         assert rec.event_type == "user_message"
@@ -293,21 +290,21 @@ class TestOneTurnPerRun:
 
     @pytest.mark.asyncio
     async def test_flush_after_agent_end_is_a_noop(self, adapter) -> None:
-        hooks = adapter.run_hooks("ses-1", user_input="hi")
+        hooks = adapter.run_hooks("ses-1", user_input="hi", auth=AUTH)
         await hooks.on_agent_end(MagicMock(), MagicMock(), "done")
         await hooks.flush()
         adapter.ingest.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_each_run_gets_its_own_interaction_id(self, adapter) -> None:
-        h1 = adapter.run_hooks("ses-1", user_input="a")
-        h2 = adapter.run_hooks("ses-1", user_input="b")
+        h1 = adapter.run_hooks("ses-1", user_input="a", auth=AUTH)
+        h2 = adapter.run_hooks("ses-1", user_input="b", auth=AUTH)
         assert h1.interaction_id != h2.interaction_id
 
     @pytest.mark.asyncio
     async def test_close_flushes_a_run_that_never_finished(self, adapter) -> None:
         """No final output (exception, max turns, interruption) → close() posts it."""
-        hooks = adapter.run_hooks("ses-1", user_input="hi")
+        hooks = adapter.run_hooks("ses-1", user_input="hi", auth=AUTH)
         await hooks.on_llm_end(MagicMock(), MagicMock(), _make_response([
             {"type": "function_call", "name": "f", "call_id": "fc_1", "arguments": "{}"},
         ]))
@@ -320,7 +317,7 @@ class TestOneTurnPerRun:
 
     @pytest.mark.asyncio
     async def test_close_warns_about_an_unflushed_run(self, adapter, caplog) -> None:
-        hooks = adapter.run_hooks("ses-1", user_input="hi")
+        hooks = adapter.run_hooks("ses-1", user_input="hi", auth=AUTH)
         with caplog.at_level("WARNING"):
             await adapter.close()
         assert hooks.interaction_id in caplog.text
@@ -330,7 +327,7 @@ class TestOneTurnPerRun:
     async def test_id_less_items_get_distinct_event_ids_within_a_turn(self, adapter) -> None:
         """Chat Completions items carry __fake_id__; two model calls in one
         turn share the interaction_id, so the fallback idx must keep running."""
-        hooks = adapter.run_hooks("ses-1", user_input="hi")
+        hooks = adapter.run_hooks("ses-1", user_input="hi", auth=AUTH)
         for text in ("checking", "done"):
             await hooks.on_llm_end(MagicMock(), MagicMock(), _make_response([
                 {"type": "message", "role": "assistant", "id": "__fake_id__",
@@ -345,10 +342,10 @@ class TestOneTurnPerRun:
     @pytest.mark.asyncio
     async def test_first_run_seeds_fast_context_once(self, adapter) -> None:
         adapter.get_context = AsyncMock(return_value={"userContext": []})  # type: ignore[method-assign]
-        hooks = adapter.run_hooks("ses-1", user_input="hi")
+        hooks = adapter.run_hooks("ses-1", user_input="hi", auth=AUTH)
         await hooks.on_agent_start(MagicMock(), MagicMock())
         await hooks.on_agent_start(MagicMock(), MagicMock())  # e.g. a handoff
-        await adapter.run_hooks("ses-1").on_agent_start(MagicMock(), MagicMock())
+        await adapter.run_hooks("ses-1", auth=AUTH).on_agent_start(MagicMock(), MagicMock())
         adapter.get_context.assert_awaited_once()
 
 
@@ -366,7 +363,7 @@ class TestComposition:
         user.on_tool_start = AsyncMock()
         user.on_tool_end = AsyncMock()
 
-        hooks = adapter.run_hooks("ses-1", next_hooks=user)
+        hooks = adapter.run_hooks("ses-1", next_hooks=user, auth=AUTH)
 
         await hooks.on_agent_start(MagicMock(), MagicMock())
         await hooks.on_agent_end(MagicMock(), MagicMock(), "done")
@@ -393,7 +390,7 @@ class TestComposition:
         user.on_tool_end = AsyncMock()
         user.on_agent_end = AsyncMock()
 
-        hooks = adapter.run_hooks("ses-1", next_hooks=user)
+        hooks = adapter.run_hooks("ses-1", next_hooks=user, auth=AUTH)
         await hooks.on_tool_end(_tool_context("c"), MagicMock(),
                                  MagicMock(), "r")
         # The turn's POST happens here and fails — must not raise:
@@ -408,28 +405,30 @@ class TestComposition:
 
 class TestRunHooksFactory:
     def test_sync_mode_raises(self, mock_async_clients) -> None:
-        with patch("agentic_context_openai.adapter.IngestionClient"), \
-             patch("agentic_context_openai.adapter.RetrievalClient"):
-            a = OpenAIAdapter(
-                agent_id="a", owner_id="o", use_async=False, **CREDS,
-            )
+        with patch("agentic_context._connections.IngestionClient"), \
+             patch("agentic_context._connections.RetrievalClient"):
+            a = OpenAIAdapter(agent_id="a", use_async=False)
         with pytest.raises(RuntimeError, match="async-only"):
-            a.run_hooks("ses-1")
+            a.run_hooks("ses-1", auth=AUTH)
 
     @pytest.mark.parametrize(
-        ("kwargs", "owner"),
-        [({}, "user-001"), ({"owner_id": "alice@corp.com"}, "alice@corp.com")],
-        ids=["defaults-to-adapter-owner", "override-wins"],
+        ("auth", "owner_id", "owner"),
+        [
+            (ctx_auth("cust-1"), None, "cust-1"),
+            (ctx_auth("cust-1"), "ignored", "cust-1"),
+            (signed_in("alice@corp.com"), None, None),  # resolved on the first hook
+        ],
+        ids=["context-auth-xid", "context-auth-ignores-owner_id", "user-not-yet-exchanged"],
     )
-    def test_owner_id_resolution(self, adapter, kwargs, owner) -> None:
-        hooks = adapter.run_hooks("ses-1", **kwargs)
+    def test_owner_id_resolution(self, adapter, auth, owner_id, owner) -> None:
+        hooks = adapter.run_hooks("ses-1", owner_id, auth=auth)
         assert hooks._owner_id == owner
 
     def test_fresh_dedup_state_per_instance(self, adapter) -> None:
         """Two calls return independent hooks (so dedup state is per-run, not
         shared across runs)."""
-        h1 = adapter.run_hooks("ses-1")
-        h2 = adapter.run_hooks("ses-1")
+        h1 = adapter.run_hooks("ses-1", auth=AUTH)
+        h2 = adapter.run_hooks("ses-1", auth=AUTH)
         assert h1 is not h2
         assert h1._seen_item_ids is not h2._seen_item_ids
 
@@ -460,7 +459,7 @@ class TestFakeIdDedup:
     )
     @pytest.mark.asyncio
     async def test_fake_id_items_are_not_deduped(self, adapter, items, field, values) -> None:
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
 
         await hooks.on_llm_end(MagicMock(), MagicMock(), _make_response(items))
 
@@ -493,7 +492,7 @@ class TestEmptyToolCallId:
     async def test_repeated_empty_call_id_invocations_have_distinct_event_ids(
         self, adapter, make_ctx,
     ) -> None:
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         ctx = make_ctx()
 
         await hooks.on_tool_end(ctx, MagicMock(), MagicMock(), "shell out 1")
@@ -510,7 +509,7 @@ class TestEmptyToolCallId:
 
     @pytest.mark.asyncio
     async def test_real_tool_call_id_still_used_verbatim(self, adapter) -> None:
-        hooks = adapter.run_hooks("ses-1")
+        hooks = adapter.run_hooks("ses-1", auth=AUTH)
         await hooks.on_tool_end(_tool_context("fc_real"), MagicMock(),
                                  MagicMock(), "r")
         (rec,) = await _flushed(adapter, hooks)
@@ -544,4 +543,4 @@ class TestVersionGate:
             {"agents.lifecycle": fake_lifecycle},
         ):
             with pytest.raises(ImportError, match=r"openai-agents >= 0\.3"):
-                adapter.run_hooks("ses-1")
+                adapter.run_hooks("ses-1", auth=AUTH)

@@ -5,8 +5,9 @@
 """Convert Claude transcript entries into normalized Record objects.
 
 One JSONL entry can produce MULTIPLE records:
-- An assistant entry with [tool_use, text] content blocks produces both
-  a tool_call record and an agent_response record
+- An assistant entry with [text, tool_use] content blocks produces an
+  agent_reasoning Trace (the text: the agent thinking before it acts) and a
+  tool_call record
 - A user entry with [tool_result, tool_result] produces multiple tool_result records
 """
 from __future__ import annotations
@@ -28,7 +29,8 @@ class RecordTransformer:
     """Converts Claude transcript entries to Records.
 
     Handles all Claude content block types:
-    - text -> Message (user_message or agent_response)
+    - text -> Message (user_message or agent_response); assistant text sent
+      with a tool call (same model message) -> Trace (agent_reasoning)
     - tool_use -> Trace (tool_call)
     - tool_result -> Trace (tool_result)
     - thinking -> Trace (agent_reasoning)
@@ -64,16 +66,20 @@ class RecordTransformer:
         """
         participant = owner_id or self.participant_id
         records: list[Record] = []
-        for entry in entries:
-            records.extend(self._transform_entry(entry, session_id, participant))
+        for entry, tool_step in zip(entries, _tool_steps(entries)):
+            records.extend(self._transform_entry(entry, session_id, participant, tool_step))
         if interaction_id is not None:
             records = [r.model_copy(update={"interaction_id": interaction_id}) for r in records]
         return records
 
     def _transform_entry(
         self, entry: dict, session_id: str, participant_id: str,
+        tool_step: bool = False,
     ) -> list[Record]:
         """Transform a single JSONL line.
+
+        ``tool_step``: the entry's model message also calls a tool, so its
+        text is reasoning (see :func:`_tool_steps`).
 
         Transcript format:
         {"type": "user"|"assistant", "uuid": "...", "timestamp": "...",
@@ -104,7 +110,19 @@ class RecordTransformer:
         for block_idx, block in enumerate(content):
             block_type = block.get("type", "")
 
-            if block_type == "text" and entry_type == "assistant":
+            if block_type == "text" and entry_type == "assistant" and tool_step:
+                records.append(self._make_record(
+                    event_id=f"{uuid}-{block_idx}" if block_idx else uuid,
+                    session_id=session_id,
+                    event_type="agent_reasoning",
+                    participant_id=self.agent_id,
+                    content=None,
+                    timestamp=ts,
+                    category="Trace",
+                    variable={"OutputValueText": block.get("text", "")},
+                ))
+
+            elif block_type == "text" and entry_type == "assistant":
                 records.append(self._make_record(
                     event_id=uuid,
                     session_id=session_id,
@@ -231,3 +249,47 @@ class RecordTransformer:
             return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
         except (ValueError, AttributeError):
             return datetime.now(timezone.utc)
+
+
+def _tool_steps(entries: list[dict]) -> list[bool]:
+    """Per entry: does its model message also call a tool?
+
+    Claude Code writes each content block of one model message as its own
+    entry, sharing ``message.id``; text whose message also calls a tool is the
+    agent working before it acts, not its reply. An entry without an id
+    belongs to the run of assistant entries up to the next non-assistant one.
+    """
+    uses = [e.get("type") == "assistant" and _has_tool_use(e) for e in entries]
+    ids = [(e.get("message") or {}).get("id") for e in entries]
+    tool_ids = {msg_id for msg_id, used in zip(ids, uses) if msg_id and used}
+    out: list[bool] = []
+    for i, entry in enumerate(entries):
+        if entry.get("type") != "assistant":
+            out.append(False)
+        elif uses[i] or (ids[i] and ids[i] in tool_ids):
+            out.append(True)
+        elif ids[i]:
+            out.append(False)
+        else:
+            out.append(_next_assistant_uses_tool(entries, uses, ids, i))
+    return out
+
+
+def _next_assistant_uses_tool(
+    entries: list[dict], uses: list[bool], ids: list[Any], i: int,
+) -> bool:
+    """For an id-less entry: an id-less assistant entry after it, before any
+    other entry, calls a tool."""
+    for j in range(i + 1, len(entries)):
+        if entries[j].get("type") != "assistant" or ids[j]:
+            return False
+        if uses[j]:
+            return True
+    return False
+
+
+def _has_tool_use(entry: dict) -> bool:
+    content = (entry.get("message") or {}).get("content")
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_use" for b in content
+    )

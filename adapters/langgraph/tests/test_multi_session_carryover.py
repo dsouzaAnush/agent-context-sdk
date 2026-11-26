@@ -133,7 +133,8 @@ from langgraph.graph import END, START, StateGraph  # noqa: E402
 
 from agentic_context_langgraph import LangGraphAdapter  # noqa: E402
 
-from .conftest import BASE_URL, CONTEXT_URL, mock_beacon_endpoints  # noqa: E402
+from ._auth import AUTH  # noqa: E402
+from .conftest import CONTEXT_URL, mock_beacon_endpoints  # noqa: E402
 
 
 @respx.mock
@@ -179,13 +180,10 @@ async def test_multi_session_carryover_with_self_driving_adapter(respx_mock):
     adapter = LangGraphAdapter(
         graph=graph,
         agent_id="bot",
-        owner_id="user-1",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
     )
     async with adapter:
-        async for _ in adapter.stream("hey, I'm back", "ses-2"):
+        async for _ in adapter.stream("hey, I'm back", "ses-2", auth=AUTH):
             pass
 
     assert captured, "graph node never executed"

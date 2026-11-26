@@ -14,17 +14,15 @@ from typing import Annotated, Any, TypedDict
 
 import httpx
 import pytest
-from agentic_context import (
-    AsyncIngestionClient,
-    AsyncSessionManager,
-    IngestionClient,
-    SessionManager,
-)
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+
+from agentic_context_langgraph import LangGraphAdapter
+
+from ._auth import AUTH, as_owner, ctx_auth, reset_owners, signed_in  # noqa: F401
 
 BASE_URL = "https://beacon.example.com"
 CONTEXT_URL = f"{BASE_URL}/api/v1/agentic/context"
@@ -37,15 +35,28 @@ def _reset_shared_policy_state():
     """Clear the process-shared policy cache between tests.
 
     ``LangGraphAdapter`` shares ``last_fetched_at`` / ``turn_idx`` across
-    instances keyed by ``(owner_id, agent_id, session_id)`` so that
+    instances keyed by ``(owner_id, agent_id, session_id, tenant)`` so that
     per-request adapters don't degrade ``SessionFirstPolicy`` to a
     fetch-every-turn loop. The tests reuse identifiers, so the cache must
     be cleared between cases.
     """
     from agentic_context_langgraph.adapter import LangGraphAdapter
     LangGraphAdapter._SHARED_POLICY_STATE.clear()
+    reset_owners()
     yield
     LangGraphAdapter._SHARED_POLICY_STATE.clear()
+    reset_owners()
+
+
+@pytest.fixture(autouse=True)
+def _clear_shared_auth_caches():
+    """Forget core's process-shared leg-1 logins between tests, so a real
+    (respx-mocked) exchange in one test never reuses another's login."""
+    from agentic_context.auth import _clear_shared_caches
+
+    _clear_shared_caches()
+    yield
+    _clear_shared_caches()
 
 
 class _State(TypedDict):
@@ -254,34 +265,55 @@ def respx_routes(respx_mock):
     return mock_beacon_endpoints(respx_mock)
 
 
-@pytest.fixture
-async def async_client():
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as c:
-        yield c
+def make_adapter(**kwargs: Any) -> LangGraphAdapter:
+    """A credential-free adapter; calls pass ``auth=AUTH`` (owner ``user-1``).
+
+    Use as ``async with make_adapter(graph=...) as adapter:``.
+    """
+    defaults: dict[str, Any] = {"agent_id": "bot", "dataspace": "default"}
+    return LangGraphAdapter(**{**defaults, **kwargs})
 
 
-@pytest.fixture
-def sync_client():
-    with IngestionClient(base_url=BASE_URL, api_key="t") as c:
-        yield c
+def use_mock_connection(
+    adapter: LangGraphAdapter, retrieval: Any, ingest: Any = None, *, auth: Any = None
+) -> Any:
+    """Open ``auth``'s (default ``AUTH``) connection on mock clients and mark
+    the adapter entered.
 
+    Stands in for ``async with adapter:`` plus a first call in unit tests
+    that stub the clients. Returns the connection.
 
-@pytest.fixture
-async def async_mgr(async_client):
-    mgr = AsyncSessionManager(
-        async_client,
-        agent_id="bot",
-        owner_id="user-1",
-        session_id="ses-1",
+    This stays on the private registry: the public path (``resolve`` with a
+    real auth) runs the token exchange and builds real HTTP clients, but
+    these tests inject ``AsyncMock`` clients, and their synchronous helpers
+    (incl. the shared ``ContextPackToolContract`` harness) can't await it.
+    """
+    from unittest.mock import AsyncMock
+
+    from agentic_context._connections import Connection, _Slot, owner_of
+
+    auth = AUTH if auth is None else auth
+    key = mock_key(owner_of(auth, "test"))
+    conn = Connection(
+        ingest if ingest is not None else AsyncMock(),
+        retrieval,
+        adapter._conns.owner_type_override or "individual",
+        key,
     )
-    yield mgr
+    adapter._conns.users._register(_Slot(auth, key, conn))
+    adapter._aenter_called = True
+    return conn
 
 
-@pytest.fixture
-def sync_mgr(sync_client):
-    return SessionManager(
-        sync_client,
-        agent_id="bot",
-        owner_id="user-1",
-        session_id="ses-1",
-    )
+def mock_key(owner: str) -> str:
+    """The connection key :func:`use_mock_connection` gives ``owner``'s auth."""
+    return f"user-mock-{owner}"
+
+
+def tool_config(session_id: str | None, owner: str = "user-1") -> dict[str, Any]:
+    """The run config ``stream()`` hands a tool for ``owner``'s mock connection."""
+    from agentic_context_langgraph.adapter import _translate_session_id
+
+    if session_id is None:
+        return {}
+    return _translate_session_id(session_id, owner, mock_key(owner))

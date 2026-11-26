@@ -164,8 +164,10 @@ Example turn with a tool call (abridged; JSON bodies are printed in full):
    `[env] loaded …` banner).
 2. Auth runs the CDP token exchange and the tenant-specific `base_url` comes
    back. With `--auth emp` (default), that is `UserContextAuth`: browser OAuth the
-   first time, then the cached refresh token. With `--auth ent`, it is `ContextAuth`
-   (service-account JWT → CDP exchange).
+   first time, then the cached refresh token. With `--auth ent`, it is
+   `ContextAuth(aid=$BEACON_AGENT_ID, xid=<owner id>)` (service-account JWT → CDP
+   exchange; the owner is the `xid`). The adapter itself takes no credentials;
+   the auth goes on every call as `stream(..., auth=auth)`.
 3. Adapter lifecycle fires: `create_conversation` →
    `create_session` → `add_participants` (409 on resume — treated as success).
 4. First turn triggers `SessionFirstPolicy`: `GET /api/v1/agentic/context`
@@ -177,8 +179,9 @@ Example turn with a tool call (abridged; JSON bodies are printed in full):
    trace records) are produced by the adapter and POSTed to
    `/entries` — unless you pass `--skip-ingest` to stub that call
    locally (see below).
-7. `/quit` → the adapter drains pending async POSTs and closes locally
-   (no `close_session` POST).
+7. `/quit` → `release(auth)` (the user is done; final for that auth), then
+   the adapter drains pending async POSTs and closes locally (no
+   `close_session` POST).
 
 ## Skipping ingest
 
@@ -200,8 +203,8 @@ remembered facts.
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `--auth` | `emp` | `emp` = `UserContextAuth` (browser OAuth login; owner defaults to the signed-in user). `ent` = `ContextAuth` (service-account JWT; needs `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT`, and `--owner-id` / `$BEACON_OWNER_ID`). |
-| `--owner-id` | `$BEACON_OWNER_ID`, else signed-in user (`emp` only) | Beacon owner id (user identity). Required with `--auth ent`. |
+| `--auth` | `emp` | `emp` = `UserContextAuth` (browser OAuth login; owner defaults to the signed-in user). `ent` = `ContextAuth` (service-account JWT; needs `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT`, and `--xid` / `--owner-id` / `$BEACON_OWNER_ID`). |
+| `--owner-id` / `--xid` | `$BEACON_XID`, else `$BEACON_OWNER_ID` (from the env or `ace_agent.env`), else signed-in user (`emp` only) | Beacon owner id (user identity); `--xid` is the same flag. Required with `--auth ent`, where it is sent as the `ContextAuth` `xid`. |
 | `--session-id` | fresh uuid | Reuse to resume a prior chat. |
 | `--agent-id` | `$BEACON_AGENT_ID` | Registered Beacon agent id. |
 | `--model` | `$ANTHROPIC_MODEL` or `claude-sonnet-4-5-20250929` | Anthropic model id. |

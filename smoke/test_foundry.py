@@ -21,7 +21,7 @@ import pytest
 
 from harness import (
     AGENT_ID, OWNER_ID, SYSTEM_PROMPT, TOOL_NAME, TURNS,
-    Capture, FakeAuth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
+    Capture, fake_auth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
     SmokeContract, lookup_order, new_session_id, read_back, script_next,
 )
 
@@ -81,12 +81,14 @@ class ScriptedChatClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatC
         return _get()
 
 
-async def drive(adapter: FoundryAdapter, client: Any, capture: Capture) -> None:
+async def drive(
+    adapter: FoundryAdapter, client: Any, capture: Capture, auth: Any,
+) -> None:
     agent = Agent(client, instructions=SYSTEM_PROMPT, name="smoke-foundry", tools=[tool(lookup_order)])
     session = AgentSession(session_id=capture.session_id)
     try:
         for turn in TURNS:
-            records = await adapter.run(agent, turn.user, session=session)
+            records = await adapter.run(agent, turn.user, session=session, auth=auth)
             replies = [r.content for r in records if r.event_type == "agent_response" and r.content]
             capture.replies.append(replies[-1] if replies else "")
     finally:
@@ -99,8 +101,8 @@ async def drive(adapter: FoundryAdapter, client: Any, capture: Capture) -> None:
 def _run_offline() -> Capture:
     capture = Capture("foundry", new_session_id("foundry"), OWNER_ID, AGENT_ID)
     with MockBeacon(capture):
-        adapter = FoundryAdapter(AGENT_ID, owner_id=OWNER_ID, auth=FakeAuth())
-        asyncio.run(drive(adapter, ScriptedChatClient(), capture))
+        adapter = FoundryAdapter(AGENT_ID)
+        asyncio.run(drive(adapter, ScriptedChatClient(), capture, fake_auth()))
     return capture
 
 
@@ -131,10 +133,8 @@ def live_capture(live_config: LiveConfig) -> Capture:
 
     async def run() -> None:
         with RecordingPassThrough(capture):
-            adapter = FoundryAdapter(
-                live_config.agent_id, owner_id=live_config.owner_id, auth=live_config.auth,
-            )
-            await drive(adapter, ScriptedChatClient(), capture)
+            adapter = FoundryAdapter(live_config.agent_id)
+            await drive(adapter, ScriptedChatClient(), capture, live_config.auth)
         capture.readback = await read_back(live_config, capture.session_id)
 
     asyncio.run(run())

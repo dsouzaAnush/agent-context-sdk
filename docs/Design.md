@@ -817,7 +817,7 @@ The Claude Agent SDK adapter (`adapters/claude/src/agentic_context_claude/`) is 
 
 The adapter package depends on `agentic_context` (core) and integrates with the Claude Agent SDK hook system. `claude_agent_sdk` itself is an **optional peer dependency** — lazy-imported only inside `hooks()`, so every other method works without it. No minimum SDK version is pinned; only the documented hook API (`UserPromptSubmit`, `Stop`) is used.
 
-**Version:** 0.4.0 (one-instance-many-sessions, lazy lifecycle, hooks-first, optional HTTP observability)
+**Version:** 0.4.0 (one-instance-many-sessions, lazy lifecycle, hooks-first, optional HTTP observability); per-call auth since the one-adapter redesign (no credentials on the constructor — see [ADVANCED.md §2](ADVANCED.md#per-call-auth-the-rules))
 
 > **What changed since 0.2.0** — The adapter no longer binds a single conversation/session at construction, and the old `delivery_mode` / `conversation_id` / `session_id` constructor args and the `start_new_session()` method are **gone**. One adapter now owns a `dict[session_id → SessionManager]` cache, every operation takes an explicit `session_id`, lifecycle is lazy (created on first ingest), and `hooks()` is the canonical integration. The old "method-binding" sync/async pattern is replaced — see §5.5.
 
@@ -829,22 +829,20 @@ The entire integration is: **construct one adapter, then call `hooks()` per conv
 from claude_agent_sdk import ClaudeAgentOptions, query
 from agentic_context_claude import ClaudeAdapter
 
-# 1. One adapter for the whole agent process (reuse across all conversations).
-adapter = ClaudeAdapter(
-    agent_id="support-agent",          # must be registered in Beacon
-    owner_id="default-owner",          # default owner; override per-session below
-    base_url="https://beacon.example.com",
-    api_key=token,
-)
+# 1. One adapter for the whole agent process (reuse across all users and
+#    conversations). No credentials, no owner.
+adapter = ClaudeAdapter(agent_id="support-agent")   # must be registered in Beacon
 
-# 2. Per conversation — wire memory in one line.
-hooks = adapter.hooks(session_id="conv-123", owner_id="user-456")
+# 2. Per conversation — wire memory in one line, with that user's auth
+#    (UserContextAuth, or ContextAuth(..., aid=, xid=)). Owner = the auth's.
+hooks = adapter.hooks(session_id="conv-123", auth=auth)
 options = ClaudeAgentOptions(model="claude-sonnet-4-20250514", hooks=hooks)
 
 async for msg in query(prompt=user_input, options=options):
     ...
 
-# 3. On process shutdown.
+# 3. User done → release(auth); process shutdown → close().
+await adapter.release(auth)
 await adapter.close()
 ```
 
@@ -858,7 +856,7 @@ await adapter.close()
 | Requirement | Why |
 |-------------|-----|
 | `agent_id` registered in Beacon (with agent config) | `get_context()` returns HTTP 500 without it (handled gracefully as `None`, but no memory) |
-| Valid Beacon `api_key` (Bearer token) | Tokens expire ~30 min — refresh via `update_token()` |
+| A per-user auth passed as `auth=` | The auth runs the token exchange, discovers `base_url`, and refreshes; a call without it raises `ValueError` |
 | `claude_agent_sdk` installed | Only for `hooks()`; all other methods work without it |
 | One `session_id` per conversation | Unified model: `session_id == conversationId` in Beacon |
 
@@ -868,8 +866,8 @@ That is the complete happy path. The rest of this section is reference: the mult
 
 The same class serves both shapes — the difference is purely how many `session_id`s you pass:
 
-- **Single-session chat app (N=1):** call `adapter.hooks(session_id, owner_id)` once for the lone conversation. The adapter caches exactly one `SessionManager`. `get_context()` / `get_session()` with no argument resolve to that session. This is the common embedded-chatbot / Streamlit case and is fully supported.
-- **Multi-session server (N>1):** one shared adapter handles every concurrent conversation; pass a distinct `session_id` to each `hooks()` call. **Always pass `session_id` explicitly** to `get_context()` / `get_session()` in this mode — the no-arg form resolves to the *most recently accessed* session, which is ambiguous under concurrency.
+- **Single-session chat app (N=1):** call `adapter.hooks(session_id, auth=auth)` once for the lone conversation. `get_context(auth=auth)` / `get_session(auth=auth)` with no `session_id` resolve to that owner's last-written session. This is the common embedded-chatbot / Streamlit case and is fully supported.
+- **Multi-session server (N>1):** one shared adapter handles every user and concurrent conversation; pass a distinct `session_id` and the user's `auth=` to each `hooks()` call. The no-`session_id` fallback is per owner (never another user's session) but ambiguous across one user's parallel sessions, so pass `session_id` explicitly there. One `session_id` serves one owner; another owner on it raises `ValueError` until `end_session()`.
 
 This is exactly how the support demo app (§5.9) runs: a single process-wide adapter, one `session_id` per chat thread.
 
@@ -908,34 +906,35 @@ adapters/claude/
 
 ### 5.3 Architecture — One Adapter, Many Sessions
 
-A single `ClaudeAdapter` instance lives for the lifetime of the agent process and owns an internal `dict[session_id → SessionManager]` cache. The first time a `session_id` is seen (via `hooks()`, `push()`, `ingest()`, `start_session()`, or a retrieval call), the adapter lazily constructs a `SessionManager` for it, binding that session's `owner_id`. One shared `IngestionClient`/`RetrievalClient` pair is reused across **all** sessions.
+A single `ClaudeAdapter` instance lives for the lifetime of the agent process. It holds no credentials: each call's `auth=` picks a **connection** (that auth's ingest + retrieval clients, opened on first use, over one shared cookie-free HTTP pool) and the owner (`auth.user_id` or `xid`). Managers are cached per `(session_id, owner, connection)`; a write call (`push`, `ingest`, `start_session`, the `Stop` hook) creates one lazily, while reads use a transient one.
 
 ```
 ClaudeAdapter (one per agent process)        ← Customer's ONLY touchpoint
-├── .hooks(session_id, owner_id)             ← Primary integration: returns hooks dict for ClaudeAgentOptions
-├── .start_session(session_id, owner_id=)    ← Optional eager lifecycle (hooks make this unnecessary)
-├── .push(session_id, input_data)            ← Ingestion: from Stop hook (lazy lifecycle on first call)
-├── .ingest(session_id, records)             ← Ingestion: direct Record list
-├── .get_context(session_id=None)            ← Retrieval: session context
-├── .get_session(session_id=None)            ← Retrieval: full session data
-├── .list_sessions()                         ← Retrieval: all sessions for owner
-├── .update_token(new_token)                 ← Token refresh (~30 min expiry)
-├── .close()                                 ← Shutdown: close all sessions + shared clients
+├── .apply_to(options, session_id, auth=)    ← Primary integration: hooks + MCP tools on ClaudeAgentOptions
+├── .hooks(session_id, auth=)                ← Hooks dict for ClaudeAgentOptions
+├── .start_session(session_id, auth=)        ← Optional eager lifecycle (hooks make this unnecessary)
+├── .push(session_id, input_data, auth=)     ← Ingestion: from Stop hook (lazy lifecycle on first call)
+├── .ingest(session_id, records, auth=)      ← Ingestion: direct Record list
+├── .get_context(session_id=None, auth=)     ← Retrieval (None → owner's last-written session)
+├── .get_session(session_id=None, auth=)     ← Retrieval: full session data
+├── .list_sessions(auth=)                    ← Retrieval: all sessions for the auth's owner
+├── .end_session(session_id)                 ← Drop one session's local state (auth stays open)
+├── .release(auth)                           ← Close one auth's connection (final for that object)
+├── .close()                                 ← Shutdown: close all sessions + connections
 │
 ├── TranscriptParser                         ← Internal (shared): reads JSONL incrementally
 ├── RecordTransformer                        ← Internal (shared): entry → Record
 ├── _default_context_formatter               ← Internal: Beacon context → string
 │
-├── _ingestion_client / _retrieval_client    ← Internal: ONE shared pair for all sessions
+├── _conns: AdapterConnections               ← Internal: one connection per auth object
 │
-└── _sessions: dict[str, SessionManager]     ← Internal: one manager per session_id
+└── managers: dict[(session_id, owner, conn) → SessionManager]
         │  (AsyncSessionManager when use_async=True, else SessionManager)
         └── each manager:
             ├── .create_session()            ← Eager lifecycle
             ├── .ingest(records)             ← Lazy lifecycle + POST entries
             ├── .get_context()               ← GET context  (by conversation_id + owner_id + agent_id)
             ├── .get_session()               ← GET session
-            ├── .list_sessions()             ← GET all sessions
             └── .close()                     ← Local cleanup (no close_session to Beacon)
 ```
 
@@ -943,7 +942,7 @@ ClaudeAdapter (one per agent process)        ← Customer's ONLY touchpoint
 
 **What the customer NEVER touches:** SessionManager, IngestionClient, RetrievalClient, TranscriptParser, RecordTransformer. All internal.
 
-**Why one shared client pair:** HTTP connection pooling and a single token to refresh (`update_token()` updates both clients in place). Per-session isolation lives in the `SessionManager` (owner/session binding), not in the transport.
+**Why one pool, per-auth clients:** HTTP connection pooling is shared by every user; each auth's clients carry that auth's token and are `attach()`-ed to it, so a refresh reaches them in place. Per-session isolation lives in the `SessionManager` (owner/session binding) and the session → owner check.
 
 ### 5.4 Lazy Lifecycle
 
@@ -959,11 +958,11 @@ There is **no required setup call**. The Beacon conversation + session + partici
 All public methods are declared **once** as `async def` and branch internally on `self._use_async`, delegating to the sync or async `SessionManager`:
 
 ```python
-async def get_context(self, session_id=None):
-    sid = session_id or self._last_session_id
+async def get_context(self, session_id=None, *, owner_id=None, auth=None):
+    sid, owner, conn = await self._resolve(session_id, owner_id, auth)
     if not sid:
         return None
-    manager = self._get_or_create_manager(sid)
+    manager = self._read_manager(sid, owner, conn)
     if self._use_async:
         return await manager.get_context()   # AsyncSessionManager → coroutine
     else:
@@ -985,38 +984,40 @@ class ClaudeAdapter:
         self,
         agent_id: str,
         *,
-        owner_id: str,
-        base_url: str,
-        api_key: str,
-        dataspace: str = "default",
+        dataspace: str | None = None,
+        owner_type: str | None = None,
         use_async: bool = True,
         http_observer: HttpObserver | None = None,
+        context_mode: str = "auto",
+        agent_participant_variable: dict[str, Any] | None = None,
     ) -> None:
 ```
 
 | Parameter | Purpose |
 |-----------|---------|
 | `agent_id` | Beacon-registered agent ID (must have agent config for `get_context()` to work) |
-| `owner_id` | **Default** owner ID. Each `hooks()` / `start_session()` call may override it per session |
-| `base_url` | Beacon API base URL |
-| `api_key` | Bearer token for authentication |
-| `dataspace` | Beacon dataspace name (default: `"default"`) |
+| `dataspace` | Beacon dataspace name (default: `CDP_DATASPACE`, else `"default"`) |
+| `owner_type` | Overrides each auth's advertised owner type |
 | `use_async` | `True` (default) for FastAPI/async agents. `False` for sync (Streamlit, scripts) |
 | `http_observer` | Optional callback fired for **every** Beacon HTTP call (request + response). For surfacing live Beacon traffic in a UI/console. Async-mode only. See §5.16.1 |
+| `context_mode` | `"auto"` or `"manual"` |
+| `agent_participant_variable` | Full override for Beacon's `AiAgentParticipant` block |
+
+No credentials and no owner: `owner_id`, `auth`, `base_url`, `api_key`, the inline JWT credentials and `secrets_*` were removed (passing them raises `TypeError`). Every Beacon call takes `auth=`.
 
 > **Migration from 0.2.0:** `delivery_mode`, `conversation_id`, and `session_id` are no longer constructor arguments. Delivery is always per-turn (each `Stop` hook ingests that turn). The conversation/session is identified per-call by `session_id`. There is no `start_new_session()` — just call `hooks()` / `push()` with a new `session_id`.
 
 ### 5.6 Public API Reference
 
-In async mode (default) every method returns a coroutine — `await` it. In sync mode (`use_async=False`) the work completes synchronously. **All operations take an explicit `session_id`** (retrieval methods accept `None` to mean "the most recently accessed session" — convenient for single-session apps, ambiguous under concurrency).
+In async mode (default) every method returns a coroutine — `await` it. In sync mode (`use_async=False`) the work completes synchronously. **Every Beacon call takes `auth=`** (required) and an optional `owner_id=` (must match a `UserContextAuth`'s user; ignored for `ContextAuth` / `ApiKeyAuth`). Retrieval methods accept `session_id=None` to mean "this owner's last-written session".
 
 #### Lifecycle (Optional — Eager)
 
 ```python
-await adapter.start_session(session_id, owner_id=None, title="")
+await adapter.start_session(session_id, title="", auth=auth)
 # → {"sessionId", "ownerId", "agentId"}
 # Optional. Eagerly creates conversation + session + participants in Beacon,
-# binding `owner_id` (defaults to the adapter's owner_id) for this session.
+# binding the auth's owner to this session.
 # Not needed with hooks — lifecycle is lazy. session_id maps to both Beacon's
 # conversationId and sessionId (unified model).
 ```
@@ -1024,12 +1025,12 @@ await adapter.start_session(session_id, owner_id=None, title="")
 #### Ingestion
 
 ```python
-await adapter.push(session_id, input_data)
+await adapter.push(session_id, input_data, auth=auth)
 # input_data: {"session_id", "transcript_path", "last_assistant_message"}
 # Parses the turn's new transcript lines, transforms to Records, ingests.
 # Lazy lifecycle: first push for a session_id creates it. Called by the Stop hook.
 
-await adapter.ingest(session_id, records)
+await adapter.ingest(session_id, records, auth=auth)
 # Direct Record list ingestion (bypasses transcript parsing).
 # Use when you construct Records yourself (e.g. the Scenario-2 profile seed).
 ```
@@ -1037,24 +1038,29 @@ await adapter.ingest(session_id, records)
 #### Retrieval
 
 ```python
-await adapter.get_context(session_id=None)   # → dict | None (best-effort, never raises)
-await adapter.get_session(session_id=None)   # → dict | None
-await adapter.list_sessions()                # → list[dict] (empty list on error)
+await adapter.get_context(session_id=None, auth=auth)   # → dict | None (Beacon read best-effort)
+await adapter.get_session(session_id=None, auth=auth)   # → dict | None
+await adapter.list_sessions(auth=auth)                  # → list[dict] (empty list on error)
+# Raise before any Beacon call: no auth= / owner mismatch / session of another
+# owner (ValueError), released auth or closed adapter (RuntimeError).
 ```
 
 #### Token Management
 
+None. Each auth refreshes its own token (before expiry and on a 401) and pushes it to the clients attached to it. `update_token()` was removed.
+
+#### Per-user lifecycle
+
 ```python
-adapter.update_token(new_token)   # sync — no await
-# Updates api_key on the shared ingestion + retrieval clients.
-# Takes effect on next HTTP call (no in-flight impact). Call when Beacon token expires (~30 min).
+await adapter.end_session(session_id)   # drop one session's local state; frees the id
+await adapter.release(auth)             # close that auth's connection; final for the object
 ```
 
 #### Shutdown
 
 ```python
 await adapter.close()
-# Closes every cached SessionManager, then the shared HTTP clients. Per-session
+# Closes every cached SessionManager and connection, then the shared HTTP pool. Per-session
 # managers do a local cleanup only — there is no close_session call to Beacon.
 ```
 
@@ -1062,7 +1068,7 @@ await adapter.close()
 
 ```python
 adapter.agent_id        # the Beacon agent ID (used by the seed module, etc.)
-adapter.session_id      # most recently accessed session_id (last dict key) — backward-compat helper
+# adapter.session_id was removed — there is no single session on a shared adapter.
 ```
 
 ### 5.7 TranscriptParser
@@ -1114,15 +1120,15 @@ In async mode (default) the POST is scheduled via `asyncio.create_task`, so `pus
 
 The `support-claude-agent-sdk` demo (FastAPI + React) is the canonical reference for the multi-session model. Its wiring:
 
-- **One shared adapter for the whole backend.** An `adapter_manager.get_adapter()` returns a single process-wide `ClaudeAdapter` (built once with `use_async=True`, the app's `agent_id`, a `"default"` owner, and a token from the auth manager). Every request reuses it — no per-conversation adapter, no pool.
-- **`owner_id` per request via header.** The frontend sends `X-Demo-Owner-Id`; the backend resolves it (default `claude-adapter-tester`) and passes it to `adapter.hooks(conversation_id, owner_id, context_formatter=...)`. Owner is the memory partition key; `session_id == conversation_id` is the conversation key.
+- **One shared adapter for the whole backend.** An `adapter_manager.get_adapter()` returns a single process-wide `ClaudeAdapter` (built once with `use_async=True` and the app's `agent_id`; no credentials). Every request reuses it — no per-conversation adapter, no pool.
+- **Owner per request via header.** The frontend sends `X-Demo-Owner-Id`; the backend builds (and caches) that end user's `ContextAuth(..., aid=, xid=<owner>)` and passes it as `adapter.hooks(conversation_id, auth=auth, context_formatter=...)`. Owner (the `xid`) is the memory partition key; `session_id == conversation_id` is the conversation key.
 - **`session_id` per chat thread.** Each thread's UUID is the `session_id`. Lazy lifecycle means thread creation does no Beacon call — the first `Stop` hook creates the conversation.
 - **One turn = one `run_agent_turn`.** It builds the system prompt, calls `adapter.hooks(...)`, hands the dict to `ClaudeAgentOptions`, and runs `query()`. The hooks do all Beacon I/O.
 
 **Scenario 2 (day-zero CRM) — genuine pre-seeded recall.** Rather than stuffing a static CRM dict into the prompt, the demo pre-loads the customer's profile into Beacon under a fixed owner (`sarah.chen@pacificfinancial.com`) so the first message of a brand-new thread already recalls it via `get_context()`:
 
 1. A seed module flattens the CRM profile into **discrete one-fact-per-entry records** (each fact = a tiny `user_message` question + `agent_response` answer pair, since the core `Record` model only has conversation event types). `event_id` is not sent, so re-seeding writes duplicates; seed once per owner.
-2. Seeding calls `adapter.start_session(SEED_SESSION_ID, owner_id="sarah.chen@…")` **then** `adapter.ingest(SEED_SESSION_ID, records)` — the owner-binding order from §5.11's note.
+2. Seeding calls `adapter.start_session(SEED_SESSION_ID, auth=sarah_auth)` **then** `adapter.ingest(SEED_SESSION_ID, records, auth=sarah_auth)`, with `sarah_auth`'s owner = `sarah.chen@…` (§5.11's note).
 3. On creating a "Day-Zero CRM" thread, the backend pins the owner to that identity and auto-seeds once (idempotent, guarded by an in-process set); a standalone script does the same for manual setup.
 4. The agent learns the customer **only** through the `get_context()` hook — validated against live Beacon, the same cross-conversation path Scenarios 1 and 3 use. A `BEACON_ONLY` flag (default on) gates an optional static-dict injection, kept purely as a demo/offline escape hatch.
 
@@ -1136,7 +1142,7 @@ This demonstrates the SDK's onboarding story end-to-end: a single shared adapter
 User sends message
         │
         ▼
-UserPromptSubmit hook → adapter.get_context(session_id)
+UserPromptSubmit hook → adapter.get_context(session_id, auth=)
         │                  → inject prior memory as additionalContext
         ▼
 Claude Agent SDK processes (model call + tools)
@@ -1149,7 +1155,7 @@ Stop hook fires with input_data:
   {session_id, transcript_path, last_assistant_message}
         │
         ▼
-await adapter.push(session_id, input_data):
+await adapter.push(session_id, input_data, auth=):
   1. parser.read_incremental(path) → new JSONL entries
   2. transformer.transform(entries) → records
   3. Filter out agent_response from transcript (flush race)
@@ -1166,26 +1172,26 @@ Returns immediately (non-blocking in async mode)
 
 ### 5.11 Multi-Session Memory Flow
 
-With the unified model, "remembering across sessions" is just two `session_id`s under the **same `owner_id`** — Beacon's `get_context()` recalls prior sessions by owner. No explicit session-switching call exists.
+With the unified model, "remembering across sessions" is just two `session_id`s under the **same owner** (the same user's auth) — Beacon's `get_context()` recalls prior sessions by owner. No explicit session-switching call exists.
 
 ```
-Conversation A (session_id = "conv-A", owner_id = "user-1"):
-  hooks = adapter.hooks("conv-A", owner_id="user-1")
+Conversation A (session_id = "conv-A", owner = "user-1"):
+  hooks = adapter.hooks("conv-A", auth=user1_auth)
   ...run turns... → Stop hooks ingest each turn to Beacon
         │
         ▼
 Later — new conversation, same user:
-Conversation B (session_id = "conv-B", owner_id = "user-1"):
-  hooks = adapter.hooks("conv-B", owner_id="user-1")
+Conversation B (session_id = "conv-B", owner = "user-1"):
+  hooks = adapter.hooks("conv-B", auth=user1_auth)
         │
         ▼
-  First turn → UserPromptSubmit → adapter.get_context("conv-B")
+  First turn → UserPromptSubmit → adapter.get_context("conv-B", auth=user1_auth)
   # Beacon returns memory from conversation A (same owner) → agent recalls it!
 ```
 
-This is exactly what the support demo's **Scenario 1 (multi-session)** and **Scenario 3 (cross-topic)** exercise, and both are validated against live Beacon. **Scenario 2 (day-zero)** is the same mechanism in reverse: a profile is *pre-seeded* under a known `owner_id` (via `start_session(owner_id=...)` then `ingest()`), so the very first turn of a brand-new conversation already recalls it through `get_context()` — no static prompt injection required. See §5.9.1.
+This is exactly what the support demo's **Scenario 1 (multi-session)** and **Scenario 3 (cross-topic)** exercise, and both are validated against live Beacon. **Scenario 2 (day-zero)** is the same mechanism in reverse: a profile is *pre-seeded* under a known owner (via `start_session(auth=...)` then `ingest(auth=...)` with that owner's auth), so the very first turn of a brand-new conversation already recalls it through `get_context()` — no static prompt injection required. See §5.9.1.
 
-> **Day-zero seeding note.** Because `SessionManager` binds `owner_id` at construction, seeding a profile for a specific owner must call `start_session(SEED_SESSION_ID, owner_id=<that owner>)` **before** `ingest()`. Going straight to `ingest()` on a fresh adapter would key the records to the adapter's default owner, and day-zero recall would silently return nothing.
+> **Day-zero seeding note.** The owner comes from the auth, so seeding a profile for a specific owner means passing **that owner's** auth (`ContextAuth(..., xid=<that owner>)` or their `UserContextAuth`) to `start_session` / `ingest`. Records seeded under any other owner are invisible to that user's `get_context()`.
 
 ### 5.12 Customer Usage — Async (FastAPI / Production, default)
 
@@ -1193,25 +1199,20 @@ This is exactly what the support demo's **Scenario 1 (multi-session)** and **Sce
 from claude_agent_sdk import ClaudeAgentOptions, query
 from agentic_context_claude import ClaudeAdapter
 
-# One adapter for the whole process (use_async=True is the default)
-adapter = ClaudeAdapter(
-    agent_id="support-agent",
-    owner_id="default-owner",
-    base_url="https://beacon.example.com",
-    api_key=token,
-)
+# One adapter for the whole process (use_async=True is the default). No credentials.
+adapter = ClaudeAdapter(agent_id="support-agent")
 
-# Per conversation — the entire integration is hooks()
-async def run_turn(session_id: str, owner_id: str, user_input: str):
+# Per conversation — the entire integration is hooks(), with that user's auth
+async def run_turn(session_id: str, auth, user_input: str):
     options = ClaudeAgentOptions(
         model="claude-sonnet-4-20250514",
-        hooks=adapter.hooks(session_id, owner_id),   # UserPromptSubmit + Stop wired
+        hooks=adapter.hooks(session_id, auth=auth),   # UserPromptSubmit + Stop wired
     )
     async for msg in query(prompt=user_input, options=options):
         ...   # UserPromptSubmit injects memory; Stop ingests the turn automatically
 
-# Token refresh (Beacon tokens expire ~30 min)
-adapter.update_token(refreshed_token)
+# Token refresh is automatic (each auth refreshes itself). User logs out:
+await adapter.release(auth)
 
 # Process shutdown
 await adapter.close()
@@ -1224,16 +1225,10 @@ Construct with `use_async=False`; `hooks()` then emits plain `def` callbacks the
 ```python
 from agentic_context_claude import ClaudeAdapter
 
-adapter = ClaudeAdapter(
-    agent_id="support-agent",
-    owner_id="customer@corp.com",
-    base_url="https://beacon.example.com",
-    api_key="...",
-    use_async=False,
-)
+adapter = ClaudeAdapter(agent_id="support-agent", use_async=False)
 
 # hooks() returns sync callbacks in this mode — pass straight to ClaudeAgentOptions
-options = ClaudeAgentOptions(hooks=adapter.hooks("conv-1", "customer@corp.com"))
+options = ClaudeAgentOptions(hooks=adapter.hooks("conv-1", auth=auth))
 
 # When done
 import asyncio
@@ -1256,12 +1251,7 @@ asyncio.run(adapter.close())
 
 ### 5.15 Token Management
 
-Beacon CDP tokens expire in ~30 minutes. The adapter provides `update_token()` which updates the `api_key` attribute on both ingestion and retrieval clients. Since clients read `api_key` on each HTTP request, the new token takes effect immediately on the next call.
-
-```python
-# In your token refresh callback (e.g. FastAPI middleware):
-adapter.update_token(new_cdp_token)
-```
+Beacon CDP tokens expire in ~30 minutes. Refresh is automatic and per auth: each `UserContextAuth` / `ContextAuth` / `ApiKeyAuth` refreshes before expiry (and once on a 401; `ContextAuth` re-logs in at most once per 30 s on a leg-2 400/401/403) and pushes the new token to the clients `attach()`-ed to it, so it takes effect on the next call. `update_token()` was removed; there is nothing to call.
 
 ### 5.16 Important: Agent Configuration for get_context()
 
@@ -1328,13 +1318,13 @@ adapter.
 
 ### 5.17 Hooks API Design (`adapter.hooks()`)
 
-The hooks API is the **primary** integration path for the Claude Agent SDK — the one-liner shown in §5.0 and §5.12. Instead of hand-writing `UserPromptSubmit` and `Stop` callbacks and threading `session_id` through them, the adapter generates closures (with `session_id`/`owner_id` captured) and returns a ready-made dict.
+The hooks API is the **primary** integration path for the Claude Agent SDK — the one-liner shown in §5.0 and §5.12. Instead of hand-writing `UserPromptSubmit` and `Stop` callbacks and threading `session_id` through them, the adapter generates closures (with `session_id` and the `auth` captured) and returns a ready-made dict.
 
 #### 5.17.1 What it collapses
 
 Without `hooks()`, a customer would have to:
-1. Write an `on_stop` callback that calls `adapter.push(session_id, input_data)`
-2. Call `get_context(session_id)` before each turn and format the result into `additionalContext`
+1. Write an `on_stop` callback that calls `adapter.push(session_id, input_data, auth=auth)`
+2. Call `get_context(session_id, auth=auth)` before each turn and format the result into `additionalContext`
 3. Wire both into `ClaudeAgentOptions(hooks=...)`
 
 The `hooks()` method does all three in one call:
@@ -1434,7 +1424,7 @@ def _default_context_formatter(context_payload: dict) -> str:
 `claude_agent_sdk` is NOT a hard dependency of the adapter package. It is lazy-imported only inside `hooks()`:
 
 ```python
-def hooks(self, session_id, owner_id=None, *, context_formatter=None):
+def hooks(self, session_id, owner_id=None, *, context_formatter=None, ..., auth=None):
     try:
         from claude_agent_sdk import HookMatcher
     except ImportError:
@@ -1521,7 +1511,7 @@ Claude Agent SDK turn lifecycle:
   Stop hook fires with input_data:
     {session_id, transcript_path, last_assistant_message}
         │
-        ├── adapter.push(session_id, input_data)
+        ├── adapter.push(session_id, input_data, auth=)
         │       ├── parser.read_incremental(path)
         │       ├── transformer.transform(entries)
         │       └── manager.ingest(records)  ← asyncio.create_task (non-blocking)
@@ -1623,29 +1613,29 @@ Frozen because hooks must not mutate the payload. Plain dataclass (not Pydantic)
 
 ```python
 LangGraphAdapter(
-    agent_id: str,
+    agent_id: str | None = None,
     *,
-    session_manager: SessionManager | AsyncSessionManager,    # required
-    graph: Any | None = None,
-    pickle_path: str | Path | None = None,
+    graph: Any | Callable[[list[BaseTool]], Any],     # required
+    # No credentials and no owner: every Beacon call takes auth=.
+    reasoning_classifier: Callable[[Any], Literal["reasoning", "reply"]] | None = None,
+    dataspace: str | None = None,                     # default: CDP_DATASPACE
+    owner_type: str | None = None,
+    ...,                                              # context_header / _message_id / _dedupe / _rank_urgent
+    context_mode: Literal["auto", "per-turn", "manual"] = "auto",
     on_session_start: Callable[[str], None] | None = None,
     on_session_end:   Callable[[str], None] | None = None,
     on_turn_start:    Callable[[TurnEvent], None] | None = None,
     on_tool_start:    Callable[[ToolEvent], None] | None = None,
     on_tool_end:      Callable[[ToolEvent], None] | None = None,
     on_error:         Callable[[ErrorEvent], None] | None = None,
+    ingestion_callbacks: IngestionCallbacks | None = None,
+    agent_participant_variable: dict[str, Any] | None = None,
 )
 ```
 
-**Adapter is the public facade.** Application code calls methods on the adapter; the adapter delegates to the manager. The adapter imports `SessionManager` / `AsyncSessionManager` types from `agentic_context.session` (type-coupled, not implementation-coupled — adapter never reads Beacon paths or wire format). The manager is constructed by the caller and injected.
+**Adapter is the public facade, and owns its transport.** Application code calls methods on the adapter; the adapter builds and owns its clients and one `AsyncSessionManager` per `(session_id, owner, connection)`. It never reads Beacon paths or wire format itself — all transport flows through those managers. There is no manager injection and no pickle loading; `graph=` is required.
 
-**XOR construction.** Exactly one of `graph` / `pickle_path` must be set. Both → `ValueError`. Neither → `ValueError`. The XOR is checked first thing in `__init__`.
-
-**Why XOR.** A live graph can serve both `snapshot()` (via `graph.get_state(cfg)`) and `stream()` (via `astream_events`). A pickle file can only serve `snapshot()` — there's no graph to drive. Allowing both would create ambiguity (which source wins for `snapshot`?).
-
-> **Security note (pickle mode).** `pickle.load` executes arbitrary code if the file is hostile. The adapter trusts the caller to have written the file themselves. The pickle path is intended for cross-process handoff where the writer and reader are under the same operator's control. If your input path is hostile, switch to the `graph=` codepath.
-
-**`mode` property.** Returns `"stream"` if `graph` was supplied, else `"snapshot"`. Reflects construction, not capability — `graph=` adapters can also serve `snapshot()` from the live graph.
+**Connections.** Every adapter routes calls through one core helper, `agentic_context._connections.AdapterConnections`. Adapters hold **no credentials**: every Beacon call carries `auth=` (none → `ValueError`). Its one per-call step, `resolve(session_id, owner_id, auth)`, is the same in Claude, LangGraph, OpenAI and Foundry; ADK uses the helper for connections and close, but resolves owner and connection from its per-session state (`bind_auth`) at flush time. The call's owner comes from the auth: `UserContextAuth` → `auth.user_id` (an `owner_id=` must equal it, checked after the token exchange); `ContextAuth` / `ApiKeyAuth` → `auth.xid` (an `owner_id=` is ignored). Each auth object gets its **own connection**, opened on first use by `UserConnections`: every connection shares one cookie-free `httpx.AsyncClient`, each gets an owner-tagged view of it plus its own ingest/retrieval clients holding that auth's token, and those clients are `auth.attach()`-ed so refreshes propagate (`release(auth)` detaches and closes them). For `ContextAuth`, leg 1 (JWT → Salesforce token) is shared per credential set and leg 2 (CDP exchange) runs per `xid`. **One session, one owner:** the adapter records each `session_id`'s owner and a call for another owner raises `ValueError` (the same owner with a new auth object is fine); `end_session(session_id)` closes the session's managers and frees the id. An adapter adds only its framework hook `on_close(conn)` (close the managers built on a connection, flushing its unfinished turns first where the adapter buffers them). Owner ids are compared exactly (not normalised). The released-auth check runs before any token exchange. `release(auth)` is final for that auth object (hooks and tools built with it included). The app owns session and auth lifetime; nothing is evicted. `close()` runs once (`aclose(prepare=, finish=)`; an overlapping call waits for the first): `prepare` runs while calls are still accepted (flush or end in-flight turns), then the connections close, then `finish` closes leftover managers.
 
 **`capabilities`.** Always `Capabilities(working=True, persistent=False)`. The adapter never reads from `BaseStore`; only the messages list is exposed through `astream_events` and `get_state`.
 
@@ -1884,26 +1874,20 @@ def _safe_call(hook: Callable | None, *args: Any) -> None:
 ```mermaid
 flowchart TD
     Start(["snapshot(session_id)"])
-    HasGraph{graph is not None?}
     GetState["state = graph.get_state(cfg)<br/>cfg = configurable.thread_id = sid"]
-    LoadPickle["state = pickle.load(file)"]
     Walk["for idx, msg in state.values&#91;'messages'&#93;"]
     Build["Record<br/>event_id = msg.id or msg-{sid}-{idx}<br/>participant_id = msg.type<br/>content = str(msg.content)<br/>timestamp = _resolve_created_at"]
     Return(["list&#91;Record&#93; chronological"])
 
-    Start --> HasGraph
-    HasGraph -->|"graph= mode"| GetState
-    HasGraph -->|"pickle_path= mode"| LoadPickle
+    Start --> GetState
     GetState --> Walk
-    LoadPickle --> Walk
     Walk --> Build
     Build --> Walk
     Build --> Return
 ```
 
 **Read path.**
-- `graph=` mode: `cfg = {"configurable": {"thread_id": session_id}}`, `state = self._graph.get_state(cfg)`.
-- `pickle_path=` mode: `state = pickle.load(open(self._pickle_path, "rb"))`.
+- `cfg = {"configurable": {"thread_id": session_id}}`, `state = self._graph.get_state(cfg)` (the graph needs a checkpointer).
 
 **Walk.** `messages = state.values.get("messages", []) or []`. The adapter relies on LangGraph's `add_messages` reducer guaranteeing chain order (append-only); chronological order falls out for free.
 
@@ -1911,15 +1895,8 @@ flowchart TD
 
 ```python
 def snapshot(self, session_id: str) -> list[Record]:
-    # 1. Translate session_id → LangGraph cfg (graph= mode only)
-    if self._graph is not None:
-        cfg = _translate_session_id(session_id)
-        state = self._graph.get_state(cfg)
-    else:
-        # pickle_path= mode: load StateSnapshot from disk
-        assert self._pickle_path is not None
-        with self._pickle_path.open("rb") as f:
-            state = pickle.load(f)
+    # 1. Translate session_id → LangGraph cfg
+    state = self._graph.get_state(_translate_session_id(session_id))
 
     # 2. Walk messages in chain order; build one record per BaseMessage
     messages = (state.values or {}).get("messages", []) or []
@@ -1939,13 +1916,13 @@ def snapshot(self, session_id: str) -> list[Record]:
 
 `_record_from_message` is the per-message builder (full body in §4.4.4). It uses `_translate_event_id`, `_translate_role`, `_translate_content`, and `_resolve_created_at` for the framework→standardized projection.
 
-The whole call is synchronous — `snapshot()` is a regular `def`, `graph.get_state` is sync, `pickle.load` is sync. Pairs with the sync `SessionManager` for the end-of-session drain pattern: the application calls `adapter.snapshot(sid)`, hands the result to `adapter.ingest(records)` (which delegates to `mgr.ingest`), then calls `adapter.close()` (which delegates to `mgr.close()`).
+The call is synchronous and a pure read — `snapshot()` is a regular `def`, `graph.get_state` is sync, and no connection is touched. For the end-of-session drain the application calls `adapter.snapshot(sid)`, hands the result to `await adapter.ingest(records, auth=auth)` (which fills in the auth's owner as the `user_message` participant and schedules it on that `(session, owner, connection)` manager), then `await adapter.close()`.
 
-**Empty-session behavior.** If the session was never invoked, `state.values["messages"]` is empty and `snapshot()` returns `[]`. `adapter.ingest([])` is a no-op, so `_ensure_lifecycle` doesn't run and no Beacon traffic happens. `adapter.close()` then issues nothing (`_session_created` is False) — clean no-op end-to-end.
+**Empty-session behavior.** If the session was never invoked, `state.values["messages"]` is empty and `snapshot()` returns `[]`. `adapter.ingest([])` is a no-op, so no manager is built and no Beacon traffic happens. `adapter.close()` then issues nothing — clean no-op end-to-end.
 
 ### 4.6 `stream(inputs, session_id) -> AsyncIterator[Record]`
 
-Async generator. Available only when constructed with `graph=`; on `pickle_path=` it raises `ValueError("stream() requires graph=...")`.
+Async generator. `stream(inputs, session_id, *, owner_id=None, auth=None)` — `auth=` is required and runs the turn on that auth's connection (owner = `auth.user_id` or `xid`; `owner_id=` must match a `UserContextAuth`).
 
 > **Today vs planned.** This section describes the **current** streaming behavior: `user_message` extracted from `inputs`, `agent_reasoning` / `agent_response` from the `stream.messages` projection, and `tool_call` / `tool_result` from `_ToolCaptureHandler` (§4.8), all ingested as one batch per turn. §4.13 keeps the earlier design notes for the lower-level v3 event path.
 
@@ -2076,7 +2053,7 @@ def _record_from_user_input(
 
 **Returns `None` when there's no user message.** Some agent runs are internal (a scheduler kicked off the graph; nobody "said" anything). In that case the adapter skips the `user_message` and goes straight to the `agent_response`.
 
-**`participant_id` for the user record.** `agent_id` identifies the bot, not the user, so the adapter needs another source for "who is the user?". The implementation uses `self._user_participant_id` when the application supplies it. Otherwise it uses the turn's resolved `owner_id` (per-turn owner, then the constructor owner, then the injected manager's `owner_id`), because Beacon marks an entry `role="owner"` only when `participantId == ownerId`. It falls back to a literal `"user"` only when no owner resolves. This is the same gap §4.13.6 Concern 7 / §11.8 documents.
+**`participant_id` for the user record.** `agent_id` identifies the bot, not the user, so the adapter needs another source for "who is the user?". The implementation uses the turn's resolved owner (from the call's `auth=`), because Beacon marks an entry `role="owner"` only when `participantId == ownerId`. `snapshot()` has no auth, so its `user_message` records carry `participant_id=None`; `ingest(records, auth=)` fills in the auth's owner. (`user_participant_id=` was removed.) This is the same gap §4.13.6 Concern 7 / §11.8 documents.
 
 **Records per turn.** A ReAct turn yields, in order: `user_message` (from `inputs`), `agent_reasoning` (when the tool-calling message has text), `tool_call` / `tool_result` per tool, and `agent_response`. All share the turn's `interaction_id`, and all are ingested together in one batch when the turn ends.
 
@@ -2153,14 +2130,16 @@ Tool-level errors come through a separate path: `_ToolCaptureHandler.on_tool_err
 
 `adapter.close()` is the only end-of-session method. It does two things:
 
-1. Delegates to `mgr.close()`, which drains pending deliveries and releases connections (idempotent). Nothing is sent to Beacon; sessions are never explicitly closed.
+1. Flushes unfinished turns and closes every session manager and per-auth connection (`self._conns.aclose(...)`), draining pending deliveries. Nothing is sent to Beacon; sessions are never explicitly closed.
 2. Fires the optional `on_session_end` user hook for in-process observability.
 
 ```python
-def close(self) -> None:
-    self._mgr.close()                              # local cleanup (no Beacon call)
-    _safe_call(self._on_session_end, self._last_session_id)  # observability (no-op if no hook)
+async def close(self) -> None:
+    await self._conns.aclose(prepare=..., finish=leftovers)   # local cleanup (no Beacon call)
+    _safe_call(self._on_session_end, self._last_session_id)   # observability (no-op if no hook)
 ```
+
+Per-session and per-user cleanup are separate: `end_session(session_id)` (fires `on_session_end(session_id)`) and `release(auth)`.
 
 The second step is a no-op when the user didn't register `on_session_end`. When a hook IS registered, it fires after the manager's local cleanup, so observers can log / emit metrics / close OTel spans at the end of the session.
 
@@ -2203,67 +2182,48 @@ Tool events depend on the tool being a real LangChain runnable (`@tool` decorato
 
 The two patterns sit on top of the manager / client described in §2. Only the LangGraph-specific moves are shown here.
 
-#### 4.9.1 Snapshot — Pickle Path (Cross-Process)
+#### 4.9.1 Snapshot — Live Graph
 
 ```mermaid
 sequenceDiagram
-    participant Agent as Agent process
-    participant Disk as ses-123.pkl
     participant App as Application
-    participant Adapter as LangGraphAdapter<br/>(pickle_path=)
-    participant Mgr as SessionManager
-    participant Client as IngestionClient
+    participant Adapter as LangGraphAdapter
+    participant Graph as graph (checkpointer)
+    participant Mgr as AsyncSessionManager<br/>(session, owner, connection)
     participant Server as Beacon
 
-    Note over Agent,Disk: writer side (any time before ship)
-    Agent->>Disk: pickle.dump(graph.get_state(cfg))
-    Note over Agent,Disk: agent process can exit
-
-    Note over App,Server: shipper side (sync, end-of-session drain)
-    App->>Client: with IngestionClient(...) as client
-    App->>Mgr: SessionManager(client, agent_id, owner_id, session_id=sid)
-    App->>Adapter: LangGraphAdapter(pickle_path=..., session_manager=mgr, agent_id=bot)
-
+    App->>Adapter: async with LangGraphAdapter(graph=g, agent_id=bot)
     App->>Adapter: records = adapter.snapshot(sid)
-    Adapter->>Disk: pickle.load(file)
-    Disk-->>Adapter: StateSnapshot
+    Adapter->>Graph: graph.get_state(cfg)
+    Graph-->>Adapter: StateSnapshot
     Adapter-->>App: list[Record]
 
-    App->>Adapter: adapter.ingest(records)
-    Adapter->>Mgr: mgr.ingest(records) (delegation)
-    Mgr->>Client: create_conversation / create_session / add_entries
-    Client->>Server: POST /conversations, /sessions, /entries
-    Server-->>Client: {accepted: N}
+    App->>Adapter: await adapter.ingest(records, auth=user_auth)
+    Adapter->>Mgr: await mgr.ingest(records) (background delivery)
+    Mgr->>Server: POST /conversations, /sessions, /participants, /entries
 
-    App->>Adapter: adapter.close()
-    Adapter->>Mgr: mgr.close() (delegation, local cleanup only)
+    App->>Adapter: await adapter.close()
+    Adapter->>Mgr: await mgr.close() (drain, local cleanup only)
 ```
 
-Two processes, four synchronous POSTs (`create_conversation`, `create_session`, `add_participants`, `add_entries`). The application drives the drain — `adapter.snapshot()` returns records, `adapter.ingest(records)` POSTs them, `adapter.close()` does local cleanup only. The manager never reaches back into the adapter.
+Four POSTs (`create_conversation`, `create_session`, `add_participants`, `add_entries`) regardless of turn count. The application drives the drain — `adapter.snapshot()` returns records, `adapter.ingest(records)` sends them, `adapter.close()` does local cleanup only.
 
-**Where's the buffer?** The serialized state file on disk IS the buffer. The SDK holds zero records in memory across the writer/shipper handoff. Records exist only as transients while `adapter.ingest(records)` is in flight. Re-running the shipper against the same file writes duplicate entries — `event_id` is not sent.
-
-#### 4.9.2 Snapshot — Live Graph (In-Process)
-
-Same shape as 4.9.1, except `adapter.snapshot(sid)` calls `graph.get_state(cfg)` directly instead of loading serialized state from disk. No file I/O, no security caveat about deserialization. Same `SessionManager`, same caller pattern, same four POSTs.
-
-**Where's the buffer?** LangGraph's checkpointer is the buffer — durable, owned by the framework, queried on demand. The SDK still holds zero records in memory between turns; `adapter.snapshot(sid)` materializes the list only when the application asks for it.
+**Where's the buffer?** LangGraph's checkpointer is the buffer — durable, owned by the framework, queried on demand. The SDK holds zero records in memory between turns; `adapter.snapshot(sid)` materializes the list only when the application asks for it. Re-running the snapshot writes duplicate entries — `event_id` is not sent.
 
 #### 4.9.3 Streaming — Per Turn (Async)
 
 ```mermaid
 sequenceDiagram
     participant App as Application<br/>(async)
-    participant Adapter as LangGraphAdapter<br/>(graph=)
-    participant Mgr as AsyncSessionManager
+    participant Adapter as LangGraphAdapter
+    participant Mgr as AsyncSessionManager<br/>(session, owner, connection)
     participant Client as AsyncIngestionClient
     participant Graph as graph.astream_events&#40;v3&#41;
     participant Server as Beacon
 
-    App->>Client: async with AsyncIngestionClient(...) as client
-    App->>Mgr: AsyncSessionManager(client, agent_id, owner_id)
-    App->>Adapter: LangGraphAdapter(graph=g, session_manager=mgr, agent_id=bot)
-    App->>Adapter: async for r in adapter.stream(inputs, sid)
+    App->>Adapter: async with LangGraphAdapter(graph=g, agent_id=bot, ...)
+    App->>Adapter: async for r in adapter.stream(inputs, sid, auth=user_auth)
+    Adapter->>Mgr: resolve owner + connection, get or build the manager
     Adapter->>Graph: await astream_events(inputs, cfg, version=v3)
     loop one iteration per turn
         Graph-->>Adapter: aggregated message
@@ -2286,27 +2246,27 @@ Per turn: one `add_entries` POST. First turn additionally pays for two lifecycle
 
 ### 4.10 LangGraph-Specific Constraints
 
-- **No in-memory buffering anywhere in the SDK.** The serialized state file (snapshot mode, cross-process) or the LangGraph checkpointer (snapshot mode, in-process) is the durable buffer. Streaming mode POSTs per turn with no intermediate state. Records are produced, handed off, and forgotten — neither the adapter nor the manager keeps a list.
+- **No in-memory buffering anywhere in the SDK.** The LangGraph checkpointer (snapshot mode) is the durable buffer. Streaming mode POSTs per turn with no intermediate state. Records are produced, handed off, and forgotten — neither the adapter nor the manager keeps a list.
 - **Manager is cadence-agnostic.** There is no `delivery_mode` flag. Whether the adapter calls `mgr.ingest()` once with a full transcript (snapshot pattern) or many times per turn (streaming pattern) is the adapter's choice. The manager always POSTs whatever it's given.
 - **Working tier only.** `astream_events` does not surface store writes; `state.values["messages"]` is what both modes walk. `Capabilities(working=True, persistent=False)`.
 - **No cursor.** The streaming model relies on the caller driving turn-by-turn. There is no "resume from last record" mechanism in this adapter today.
 - **The adapter does not own the graph's lifecycle.** If you abort the loop, the graph aborts. If your loop survives the graph, you'll see clean termination.
-- **`pickle_path=` mode rejects `stream()`.** Calling `stream()` on a pickle-mode adapter raises `ValueError`. Check `adapter.mode == "stream"` before calling if you accept either construction path from upstream code.
+- **One session, one owner.** Another owner on a known `session_id` raises `ValueError`; call `end_session()` when a conversation ends.
 - **Order is preserved** by `add_messages` semantics — the messages list is append-only across the chain.
 
 ### 4.11 Verification Checklist (LangGraph)
 
 When integrating, verify in this order:
 
-**Snapshot (pickle path, cross-process):**
-1. Build a tiny graph with a checkpointer, invoke once, persist `graph.get_state(cfg)` to a tmp file with `pickle.dump`.
-2. `LangGraphAdapter(pickle_path=tmp, agent_id="bot", session_manager=mgr).snapshot(sid)` returns N records, all chronologically ordered.
-3. `adapter.ingest(records); adapter.close()` POSTs four times to Beacon.
-
-**Snapshot (live graph, in-process):**
+**Snapshot:**
 1. Build a tiny graph with a checkpointer, invoke once.
-2. `LangGraphAdapter(graph=g, session_manager=mgr, agent_id="bot").snapshot(sid)` returns the same shape.
-3. `adapter.ingest(records); adapter.close()` POSTs four times.
+2. `async with LangGraphAdapter(graph=g, agent_id="bot") as adapter:` then `adapter.snapshot(sid)` returns N records, all chronologically ordered.
+3. `await adapter.ingest(records, auth=auth)` then close POSTs four times to Beacon.
+
+**Per-user connections:**
+1. Two `UserContextAuth`s; `await adapter.run("hi", session_id=..., auth=...)` for each.
+2. Each user's `/entries` POST carries their own bearer token and `conversationOwnerId == auth.user_id`.
+3. `await adapter.release(alice)` closes only Alice's connection; Bob keeps working.
 
 **Streaming:**
 1. Build a graph with a `FakeListChatModel(responses=["hello"])`.
@@ -2685,9 +2645,7 @@ The public API gains one new optional constructor kwarg (`reasoning_classifier`)
 LangGraphAdapter(
     agent_id: str,
     *,
-    session_manager: SessionManager | AsyncSessionManager,
-    graph: Any | None = None,
-    pickle_path: str | Path | None = None,
+    graph: Any,
     # NEW — used by both snapshot and streaming reasoning detection:
     reasoning_classifier: Callable[[Any], Literal["reasoning", "reply"]] | None = None,
     # ... existing on_* hook kwargs ...
@@ -2750,7 +2708,7 @@ When implementing, verify in this order:
 
 **Cross-turn `interaction_id` isolation:**
 1. Run two turns in one session.
-2. Confirm turn 1's records share `interactionId="turn-{sid}-0"`, turn 2's records share `interactionId="turn-{sid}-1"`. No mixing.
+2. Confirm each turn's records share one `interactionId="turn-{sid}-<uuid>"`, different from the other turn's. No mixing.
 
 #### 4.13.9 Implementation Order
 
@@ -2810,11 +2768,8 @@ No `parser.py` or `transformer.py` — ADK gives structured objects directly via
 **Customer wires it like this:**
 
 ```python
-adapter = GoogleAdkAdapter(
-    agent_id="taskflow-agent",
-    owner_id="user@example.com",
-    session_manager=mgr,
-)
+adapter = GoogleAdkAdapter(agent_id="taskflow-agent")   # no credentials
+await adapter.bind_auth(session_id, user_auth)   # per session, before the first turn
 
 agent = LlmAgent(
     model="gemini-2-flash",
@@ -2923,7 +2878,7 @@ Record(
 
 #### `after_model` → `agent_reasoning` (is_tool_call=True) or `agent_response` (is_tool_call=False)
 
-When `is_tool_call=True`, Gemini produced intermediate reasoning before calling a tool — maps to `agent_reasoning` (`category="Trace"`, `variable` carries the text). When `is_tool_call=False`, it's the final reply — maps to `agent_response` (`category="Message"`, `content` carries the text).
+When `is_tool_call=True`, any text Gemini sent with the tool call is intermediate reasoning — maps to `agent_reasoning` (`category="Trace"`, `variable` carries the text). When `is_tool_call=False`, it's the final reply — maps to `agent_response` (`category="Message"`, `content` carries the text). Thought parts (`part.thought is True`) are never reply text: they become their own `agent_reasoning`, before the response's text record, so one response can yield two records. Token counts go on the response's last record only. Partial SSE chunks (`llm_response.partial is True`) are skipped; the complete response that follows is recorded.
 
 **`is_tool_call=True` → `agent_reasoning`:**
 
@@ -2937,8 +2892,8 @@ Record(
     interaction_id=self._interaction_ids[session_id],
     participant_id=self.agent_id,
     content=None,
-    variable={"OutputValueText": <joined text from llm_response.content.parts>},
-    metadata={"source": "after_model_callback", ...tokens},
+    variable={"OutputValueText": <joined non-thought text from llm_response.content.parts>},
+    metadata={"source": "after_model_callback", ...tokens},  # tokens on the last record only
     timestamp=datetime.now(tz=timezone.utc),
 )
 ```
@@ -2954,7 +2909,7 @@ Record(
     category="Message",
     interaction_id=self._interaction_ids[session_id],
     participant_id=self.agent_id,
-    content=<joined text from llm_response.content.parts>,
+    content=<joined non-thought text from llm_response.content.parts>,
     variable=None,
     metadata={"source": "after_model_callback", ...tokens},
     timestamp=datetime.now(tz=timezone.utc),
@@ -3006,10 +2961,17 @@ class GoogleAdkAdapter:
     def __init__(
         self,
         agent_id: str,
-        owner_id: str,               # identifies the human; used as participant_id on user_message
         *,
-        session_manager: AsyncSessionManager,
-    ) -> None
+        dataspace: str | None = None,
+        owner_type: str | None = None,
+        context_mode: str = "auto",        # "auto" | "manual"
+        http_observer: HttpObserver | None = None,
+        agent_participant_variable: dict[str, Any] | None = None,
+    ) -> None                              # no credentials, no owner
+
+    async def bind_auth(self, session_id: str, auth: PerCallAuth) -> None
+    async def release(self, auth: PerCallAuth) -> None
+    async def end_session(self, session_id: str) -> None
 
     def wrap_before_model(self, existing: Callable | None = None) -> Callable
     def wrap_after_model(self, existing: Callable | None = None) -> Callable
@@ -3019,21 +2981,13 @@ class GoogleAdkAdapter:
 
 Each `wrap_*` method accepts an optional `existing` callback. If provided, it is called first; the adapter's logic runs after. This allows composing the adapter with pre-existing application callbacks without losing either.
 
-`session_manager` is injected at construction. Once `AsyncSessionManager` + `AsyncIngestionClient` land in master, the constructor will accept `base_url` / `api_key` / `dataspace` directly and instantiate the manager internally.
+The adapter builds its own clients and managers; there is no manager injection, and it holds no credentials. `bind_auth(session_id, auth)` (required before a session's first turn) routes a session onto that auth's own connection; a different owner on a bound session raises `ValueError` (via `agentic_context._connections.AdapterConnections`, as in every adapter); managers are keyed `(session_id, owner, connection)`; the routing lasts until `end_session(session_id)`. `release(auth)` closes one auth's connection; `close()` flushes in-flight turns, then closes every connection.
 
 ---
 
-### 5.8 Sync vs Async Detection
+### 5.8 Sync vs Async
 
-The adapter detects at construction whether the injected session manager's `ingest` is async:
-
-```python
-self._is_async = inspect.iscoroutinefunction(
-    getattr(session_manager, "ingest", None)
-)
-```
-
-In practice, ADK always uses the async path. The detection makes the adapter safe to test with a sync mock.
+The adapter always uses the async stack (`AsyncSessionManager` over `AsyncIngestionClient`); ADK callbacks run on the event loop.
 
 ---
 
@@ -3110,13 +3064,8 @@ from google.adk.agents import LlmAgent
 from google.adk.runners import Runner
 
 async def main():
-    adapter = GoogleAdkAdapter(
-        agent_id="taskflow-agent",
-        owner_id="user@example.com",
-        base_url="https://beacon.example.com",
-        api_key="...",
-        dataspace="default",
-    )
+    adapter = GoogleAdkAdapter(agent_id="taskflow-agent", dataspace="default")
+    await adapter.bind_auth("ses-001", user_auth)   # owner = user_auth's user_id / xid
 
     agent = LlmAgent(
         model="gemini-2-flash",
@@ -3304,7 +3253,9 @@ ingest_agent_message ──► POST /entries (agent)
 | `invalid_pack` | Unknown pack id | Choose from `valid_pack_ids` |
 
 Do not pass `owner_id` or `agent_id` into mid-turn tools — identity is
-bound at `start_conversation` / `authenticate`.
+bound at `start_conversation` / `authenticate` (`call_tool` strips an
+`owner_id` argument). The owner is `auth.xid`, else `auth.user_id` (a
+passed `owner_id` must equal it), else `owner_id=`.
 
 ### 8.6 Trade-offs
 

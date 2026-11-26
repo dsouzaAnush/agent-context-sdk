@@ -29,7 +29,11 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from agentic_context import AgentContextClient, CONTEXT_PACK_INSTRUCTION
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from _demo_auth import anthropic_api_key, build_auth  # noqa: E402
+from _demo_auth import (  # noqa: E402
+    anthropic_api_key,
+    build_auth,
+    build_auth_service_account,
+)
 
 
 def _load_env_file(path: Path) -> None:
@@ -179,7 +183,6 @@ def _build_graph(
     model_with_tools,
     tools,
     lifecycle: dict[str, Any],
-    owner_id: str | None = None,
     owner_type: str | None = None,
 ):
     """Graph: pre_turn → agent/tools → post_turn."""
@@ -193,8 +196,8 @@ def _build_graph(
                 "auth": auth,
                 "agent_id": agent_id,
             }
-            if owner_id:
-                open_kwargs["owner_id"] = owner_id
+            # No owner_id=: a ContextAuth's owner is its xid, a
+            # UserContextAuth's is the signed-in user.
             if owner_type:
                 open_kwargs["owner_type"] = owner_type
             opened = await asyncio.to_thread(ace.start_conversation, **open_kwargs)
@@ -280,7 +283,10 @@ async def main_async(
     agent_id = _require("BEACON_AGENT_ID")
     # Optional: unset means api.anthropic.com.
     gateway_base = os.environ.get("ANTHROPIC_BASE_URL") or None
-    auth = build_auth(agent_id)
+    # A customer owner id → service-account ContextAuth(aid=agent_id,
+    # xid=owner_id), whose owner is the xid; none → the signed-in
+    # UserContextAuth user is the owner.
+    auth = build_auth_service_account(agent_id, owner_id) if owner_id else build_auth(agent_id)
     ace = AgentContextClient()
     session_id = f"client-direct-{uuid.uuid4().hex[:8]}"
     lifecycle: dict[str, Any] = {"opened": False, "pack_ids": [], "system": ""}
@@ -359,7 +365,6 @@ async def main_async(
         model_with_tools=model_with_tools,
         tools=tools,
         lifecycle=lifecycle,
-        owner_id=owner_id,
         owner_type=owner_type,
     )
 
@@ -367,8 +372,8 @@ async def main_async(
     print(f"session={session_id} (open on first pre_turn)")
     if owner_id:
         print(
-            f"owner_id={owner_id} owner_type={owner_type or '(auth default)'} "
-            f"(auth user={getattr(auth, 'user_id', None)!r})"
+            f"owner_id={owner_id} (ContextAuth xid) "
+            f"owner_type={owner_type or '(auth default)'}"
         )
     else:
         print(
@@ -439,9 +444,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--owner-id",
-        default=os.environ.get("BEACON_OWNER_ID"),
-        help="Customer owner_id for AgentContextClient (defaults to $BEACON_OWNER_ID, "
-        "else the signed-in UserContextAuth user).",
+        "--xid",
+        dest="owner_id",
+        default=None,
+        help="Customer owner id (--xid is the same flag). Opt-in: when passed, auth is a service-account "
+        "ContextAuth with xid=<owner id> (needs SF_PRIVATE_KEY_PATH, SF_SUBJECT). "
+        "Omitted (default), you sign in and the UserContextAuth user is the owner.",
     )
     parser.add_argument(
         "--owner-type",

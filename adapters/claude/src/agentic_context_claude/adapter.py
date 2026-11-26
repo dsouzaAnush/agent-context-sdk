@@ -8,39 +8,24 @@ Single adapter instance per agent. Manages multiple sessions internally —
 no external adapter-manager needed. Lifecycle is lazy (triggered on first
 ingestion via hooks).
 
-Usage (credentials — recommended; SDK manages token exchange + refresh):
+No credentials on the adapter: every Beacon call takes the end user's
+per-call ``auth=`` — a ``ContextAuth(..., aid=, xid=)`` (service account acting
+for one end user, owner = xid), an ``ApiKeyAuth(api_key, aid=, xid=)``, or a
+signed-in user's ``UserContextAuth`` (owner = the user). The app owns each
+auth's lifecycle and calls ``adapter.release(auth)`` when that user is done.
 
-    adapter = ClaudeAdapter(
-        agent_id="my-agent",
-        owner_id="default-owner",
-        private_key=Path("server.key").read_text(),
-        consumer_key="3MVG...",
-        subject="user@org.com",
-        login_url="login.salesforce.com",
-    )
+    adapter = ClaudeAdapter(agent_id="my-agent")
 
-Usage (shared ContextAuth instance — recommended when sharing auth across adapters):
-
-    auth = ContextAuth(private_key=..., consumer_key=..., subject=..., login_url=...)
-    adapter = ClaudeAdapter(agent_id="my-agent", owner_id="default-owner", auth=auth)
-
-Usage (API key only — the SDK downloads everything else from the secrets server):
-
-    # The customer holds just an API key; private_key/consumer_key/etc. are
-    # downloaded from the secrets server (secrets_url= or the
-    # AGENTIC_CONTEXT_SECRET_SERVER_URL env var) on the first token fetch.
-    # Production may still pass explicit credentials (above) — both paths coexist.
-    adapter = ClaudeAdapter(agent_id="my-agent", secrets_api_key="...",
-                            secrets_url="https://secrets.example.com")
-
-    # Per conversation — just call hooks. That's it.
-    hooks = adapter.hooks(session_id="conv-123", owner_id="user-456")
+    # Per end user — one auth serves all of that user's conversations.
+    auth = ContextAuth(private_key=..., consumer_key=..., subject=...,
+                       login_url=..., aid="my-agent", xid="customer-123")
+    hooks = adapter.hooks(session_id="conv-123", auth=auth)
     options = ClaudeAgentOptions(model="claude-sonnet-4-20250514", hooks=hooks)
     async for msg in query(prompt=user_input, options=options):
         ...
 
-    # On shutdown
-    await adapter.close()
+    await adapter.release(auth)   # when that user is done
+    await adapter.close()         # on shutdown
 
 The hooks handle ingestion (and mode-dependent recall):
 - Stop: push() → ingest transcript to Beacon (fire-and-forget, lazy lifecycle)
@@ -54,37 +39,41 @@ Recommended default wiring (on-demand tool + ingest hook):
 
     options = ClaudeAgentOptions(
         model="claude-sonnet-4-20250514",
-        mcp_servers={"context": adapter.mcp_server(session_id, owner_id)},
+        mcp_servers={"context": adapter.mcp_server(session_id, auth=auth)},
         allowed_tools=["mcp__context__recall_customer_context"],
-        hooks=adapter.hooks(session_id, owner_id),   # Stop-ingest (+ opt-in recall)
+        hooks=adapter.hooks(session_id, auth=auth),   # Stop-ingest (+ opt-in recall)
     )
 
 Alternatively, wire all of the above in ONE call with apply_to():
 
     options = adapter.apply_to(
         ClaudeAgentOptions(model="claude-sonnet-4-20250514", system_prompt=MY_PROMPT),
-        session_id, owner_id,
+        session_id, auth=auth,
     )
     # → memory MCP server + allowed tool + Stop-ingest hook + guidance, merged
     #   onto (a copy of) your options without clobbering anything already there.
 
 Public API:
-    adapter.apply_to(options, session_id, owner_id)  # One-call wiring (server+tool+hooks+guidance)
-    adapter.hooks(session_id, owner_id)        # Stop-ingest (+ mode-dependent recall)
-    adapter.mcp_server(session_id, owner_id)   # On-demand memory MCP server (auto-installed)
-    adapter.default_tools(session_id, owner_id)# The SDK-provided tools (for custom servers)
-    adapter.make_context_retrieval_tool(...)         # The recall_customer_context tool alone
+    Every call below takes ``auth=`` (required for anything that talks to Beacon).
+
+    adapter.apply_to(options, session_id, auth=auth)  # One-call wiring (server+tool+hooks+guidance)
+    adapter.hooks(session_id, auth=auth)        # Stop-ingest (+ mode-dependent recall)
+    adapter.mcp_server(session_id, auth=auth)   # On-demand memory MCP server (auto-installed)
+    adapter.default_tools(session_id, auth=auth)# The SDK-provided tools (for custom servers)
+    adapter.make_context_retrieval_tool(...)    # The recall_customer_context tool alone
     adapter.context_system_prompt_guidance()    # Opt-in system-prompt text teaching tool use
     adapter.set_context_mode("auto"|"manual")   # Runtime context-mode toggle
-    adapter.start_session(session_id)          # Optional — eager lifecycle
-    adapter.get_context(session_id)            # Manual context retrieval
-    adapter.get_session(session_id)            # Get full session data
-    adapter.list_sessions(owner_id)            # List sessions for a given owner
-    adapter.close()                            # Shutdown all sessions + clients
+    adapter.start_session(session_id, auth=auth)# Optional — eager lifecycle
+    adapter.get_context(session_id, auth=auth)  # Manual context retrieval
+    adapter.get_session(session_id, auth=auth)  # Get full session data
+    adapter.list_sessions(auth=auth)            # List the auth's owner's sessions
+    adapter.end_session(session_id)             # Drop one session's local state
+    adapter.release(auth)                       # Close one end user's connection
+    adapter.close()                             # Shutdown all sessions + clients
 
-Token exchange and refresh are fully automatic — the adapter performs the
-JWT → CDP exchange on construction and refreshes (timer + 401-retry) for the
-rest of its lifetime. No manual token management.
+Token exchange and refresh are automatic: each auth exchanges on its first
+call and refreshes (timer + 401-retry) until released. ContextAuths with the
+same service-account credentials share the JWT login.
 """
 from __future__ import annotations
 
@@ -107,29 +96,56 @@ from agentic_context import (
     CONTEXT_PACK_INSTRUCTION,
     CONTEXT_PACK_TIMEOUT_S,
     CONTEXT_PACK_LIST_MARKER,
-    ApiKeyAuth,
-    AsyncIngestionClient,
     AsyncSessionManager,
-    ContextAuth,
     Capabilities,
-    IngestionClient,
     Record,
     SessionManager,
 )
 from agentic_context.retrieval import (
     CONTEXT_PACK_VERSION_GUIDANCE,
-    AsyncRetrievalClient,
     SessionPrompt,
-    RetrievalClient,
     context_pack_params,
     patch_pack_version_in_catalog,
     version_mismatch_entry,
+)
+from agentic_context._connections import (
+    AdapterConnections,
+    Connection,
+    PerCallAuth,
+    check_live,
+    check_session_owner,
+    known_owner,
+    owner_of_request,
+    require_auth,
+    shared_http_client,
 )
 
 from .parser import TranscriptParser
 from .transformer import RecordTransformer
 
 logger = logging.getLogger(__name__)
+
+# The catalog block before any fetch (or after a fetch listing no packs).
+_EMPTY_PACK_LIST = f"{CONTEXT_PACK_LIST_MARKER}\n{{}}"
+
+
+@dataclasses.dataclass(eq=False)
+class _PackCatalog:
+    """The adapter's context-pack state: the catalog the last fetch returned
+    (allowed ids, the rendered block, pack versions) and the pinned
+    context-pack instruction (per session, with its fetch cooldown).
+
+    Per agent by design: the catalog is the same for every user, so one
+    adapter-wide copy is shared by all of them. Each fetch still runs on the
+    calling user's connection.
+    """
+
+    prompt: SessionPrompt = dataclasses.field(
+        default_factory=lambda: SessionPrompt(CONTEXT_PACK_INSTRUCTION)
+    )
+    pack_ids: set[str] = dataclasses.field(default_factory=set)
+    pack_list: str = _EMPTY_PACK_LIST
+    pack_versions: dict[str, int] = dataclasses.field(default_factory=dict)
 
 # The framework SDK this adapter drives. It is NOT a dependency of
 # agentic-context (you already run Claude); it is imported lazily inside the
@@ -172,6 +188,7 @@ def _require_sdk(method: str) -> None:
 # awaitable. It must never raise (the adapter swallows exceptions defensively).
 HttpObserver = Callable[[dict], Any]
 
+_NAME = "ClaudeAdapter"
 
 class ClaudeAdapter:
     """Claude Agent SDK adapter — one instance per agent, manages N sessions.
@@ -185,43 +202,33 @@ class ClaudeAdapter:
 
     Args:
         agent_id: Beacon registered agent ID.
-        owner_id: REQUIRED. Default owner ID bound to this adapter. Used as the
-            fallback when a per-call owner is not supplied. This adapter is
-            designed as a single, process-wide instance shared across many
-            owners — in a multi-user app, pass the real end-user owner per call
-            via ``hooks(session_id, owner_id=...)``,
-            ``mcp_server(session_id, owner_id=...)`` / ``apply_to(...)`` and
-            ``list_sessions(owner_id=...)``. The per-call owner scopes both
-            reads (recall) AND writes: user messages are attributed to that
-            owner on ingestion, so the constructor default never leaks onto
-            another user's transcript. For the single-owner / quick-start case,
-            pass the one owner here. Construction raises ``ValueError`` when
-            empty — a shared adapter must not attribute transcripts to a
-            placeholder owner.
-        auth: A shared ``ContextAuth`` instance. Recommended when the same
-            credentials back multiple adapters (Claude + ADK + LangGraph) so a
-            single token exchange/refresh cycle is shared across all of them.
-            Takes precedence over the inline credential params.
-        private_key: PEM-encoded RSA private key for the connected app. Supply
-            this together with ``consumer_key``, ``subject`` and ``login_url``
-            and the adapter builds a ``ContextAuth`` internally — the SDK then
-            performs the JWT → CDP token exchange and refreshes automatically.
-            ``base_url`` is discovered from the exchange.
-        consumer_key: OAuth consumer key (client_id) of the connected app.
-        subject: Salesforce username authorised for the JWT bearer flow.
-        login_url: Salesforce login host (no scheme), e.g.
-            ``"login.salesforce.com"``.
-        secrets_api_key: An API key for the secrets server. When supplied (and
-            neither ``auth`` nor inline credentials are given), the adapter
-            builds an ``ApiKeyAuth`` that downloads the full connected-app
-            credential set (private key, consumer key, subject, login URL) from
-            the secrets server on the first token fetch. This is the "customer
-            only has an API key" path — everything else is fetched for them.
-            Production may keep using ``auth=`` / inline credentials unchanged.
-        secrets_url: Base URL of the secrets server used by ``secrets_api_key``.
-            Falls back to the ``AGENTIC_CONTEXT_SECRET_SERVER_URL`` environment
-            variable when empty; no host is baked into the SDK. Must be
-            ``https://``.
+        The adapter holds no credentials. Every call that talks to Beacon
+        (:meth:`hooks`, the tool builders, :meth:`mcp_server`,
+        :meth:`apply_to`, :meth:`push`, :meth:`ingest`, :meth:`start_session`,
+        :meth:`get_context`, :meth:`get_session`, :meth:`list_sessions`) takes
+        the end user's ``auth=``:
+
+        - ``ContextAuth(..., aid=, xid=)`` or ``ApiKeyAuth(api_key, aid=,
+          xid=)``: a service account acting for one end user; owner = ``xid``
+          (an ``owner_id=`` passed too is ignored).
+        - ``UserContextAuth``: a signed-in user; owner = ``auth.user_id``
+          (an ``owner_id=`` passed too must match).
+
+        Each auth gets its own connection, opened on first use and kept until
+        :meth:`release` (final for that auth object) or :meth:`close`. One
+        auth serves all of its owner's conversations; the app decides when
+        that user is done. Connections share one cookie-free HTTP pool.
+        One session serves one owner: the first owner to use a session id
+        keeps it, and a call for another owner on it raises ``ValueError``
+        (the same owner with a new auth is fine). Beyond that, who may read a
+        session is enforced by Beacon (the token). A call with no
+        ``session_id`` goes to the owner's most recently written session.
+        :meth:`end_session` drops one session's local state and leaves the
+        auth open. The context-pack catalog and the pinned instruction are
+        per agent (shared by every user of the adapter).
+        owner_type: Overrides each auth's advertised owner type (individual
+            for a ``ContextAuth`` / ``ApiKeyAuth``, employee for a signed-in
+            user).
         context_mode: How the adapter feeds cross-session memory into the
             conversation. One facade over the injection cadence, mirroring the
             other adapters (ADK/LangGraph) so the knob is named and valued
@@ -256,20 +263,6 @@ class ClaudeAdapter:
         self,
         agent_id: str,
         *,
-        owner_id: str | None = None,
-        # Pass a shared ContextAuth instance (recommended when sharing auth across adapters)
-        auth: ContextAuth | None = None,
-        # Credential-based auth — SDK manages token exchange and refresh
-        private_key: str = "",
-        consumer_key: str = "",
-        subject: str = "",
-        login_url: str = "",
-        # API-key auth — customer passes ONLY this and the SDK fetches the full
-        # connected-app credential set from the secrets server at first token
-        # fetch. secrets_url falls back to the AGENTIC_CONTEXT_SECRET_SERVER_URL
-        # env var; no host is baked into the SDK.
-        secrets_api_key: str = "",
-        secrets_url: str = "",
         dataspace: str | None = None,
         owner_type: str | None = None,
         use_async: bool = True,
@@ -288,13 +281,6 @@ class ClaudeAdapter:
         self._agent_participant_variable = (
             dict(agent_participant_variable) if agent_participant_variable is not None else None
         )
-        if not owner_id:
-            raise ValueError(
-                "ClaudeAdapter requires owner_id. Pass the end-user id (or a "
-                "stable service-account id for single-tenant deployments). "
-                "There is no default — a shared adapter must not attribute "
-                "transcripts to a placeholder owner."
-            )
         # Soft, non-fatal nudge: the Claude Agent SDK is imported lazily inside
         # hooks()/mcp_server()/the tools, so construction and the pure-ingest
         # path work without it. But if it is missing, warn HERE — at a
@@ -310,26 +296,30 @@ class ClaudeAdapter:
                 "The pure ingestion path (push/get_context/ingest) works without it.",
                 stacklevel=2,
             )
-        self._owner_id = owner_id
         self._use_async = use_async
         # Mirror LangGraphAdapter: explicit kwarg wins, else CDP_DATASPACE
         # env var, else "default". Treats empty strings as missing — an
         # empty `dataspace` header is a silent footgun at the wire level.
         dataspace = dataspace or os.environ.get("CDP_DATASPACE") or "default"
         self._dataspace = dataspace
-        self._owner_type_override = owner_type
         self._http_observer = http_observer
         self._context_mode = _normalize_context_mode(context_mode)
         # Sessions that have already had their conversation-open turn. Used by
         # the "auto" cadence to seed context exactly once per session (see
         # _should_inject_fast_context). A UserPromptSubmit hook is bound to one
-        # session_id, so this set is keyed on that id.
+        # session_id, so this set is keyed on that id. A session is marked
+        # only once its turn resolved a connection, so a failed turn doesn't
+        # use up the seed.
         self._sessions_opened: set[str] = set()
-        self._allowed_pack_ids: set[str] = set()
-        self._allowed_context_pack_list: str = f"{CONTEXT_PACK_LIST_MARKER}\n{{}}"
-        # Server-side context_pack_instruction prompt, fetched on
-        # a session's first UserPromptSubmit and pinned for that session.
-        self._context_pack_prompt = SessionPrompt(CONTEXT_PACK_INSTRUCTION)
+        # One session serves one owner: session_id → the owner that first used
+        # it. A different owner on a known session raises (check_session_owner).
+        self._session_owners: dict[str, str] = {}
+        # session_id → owner, in write order (moved to the end on every
+        # write): session_id=None calls go to the owner's latest entry.
+        self._written: OrderedDict[str, str] = OrderedDict()
+        # Adapter-wide (per agent) context-pack state: catalog + pinned
+        # server-side context_pack_instruction; see _PackCatalog.
+        self._pack_catalog = _PackCatalog()
         # Hook additionalContext stays in Claude's history, so the instruction
         # and pack catalog are attached once per Claude conversation (keyed on
         # the hook input's session_id), not every turn. Maps conversation id →
@@ -338,113 +328,41 @@ class ClaudeAdapter:
         # when the turn that carried it never reached Stop.
         self._attached_blocks: OrderedDict[str, dict[str, tuple[int, bool]]] = OrderedDict()
         self._attached_lock = threading.Lock()
-        # Cached pack-id -> catalog version. Populated from the fetched catalog
-        # (ints only, never nulls or bools) so the get_context_pack handler can
-        # fill it in for the model when the model omits context_pack_version
-        # (enforcing the MUST declared in CONTEXT_PACK_VERSION_GUIDANCE at the
-        # SDK boundary). Patched on status=version_expired so subsequent calls
-        # pin to the new revision without a catalog refresh.
-        self._pack_versions: dict[str, int] = {}
+        # Claude-specific: transcript parsing. The end-user owner is threaded
+        # per turn via _extract_turn(owner_id=...), so each user's messages are
+        # attributed to them.
+        self._parser = TranscriptParser()
+        self._transformer = RecordTransformer(agent_id, "")
 
-        # Resolve auth: shared instance > inline credentials > API key. The
-        # static pre-minted token path is gone — production must use ContextAuth
-        # so token exchange, refresh and 401-retry are handled by the SDK. The
-        # API-key path is a convenience that downloads those same credentials
-        # from the secrets server (lazily, on the first token fetch below), then
-        # behaves identically.
-        if auth is not None:
-            self._auth: ContextAuth | ApiKeyAuth = auth
-        elif private_key and consumer_key and subject and login_url:
-            self._auth = ContextAuth(
-                private_key=private_key,
-                consumer_key=consumer_key,
-                subject=subject,
-                login_url=login_url,
-            )
-        elif secrets_api_key:
-            # Build an ApiKeyAuth that downloads its credential bundle from the
-            # secrets server. secrets_url="" defers to the
-            # AGENTIC_CONTEXT_SECRET_SERVER_URL env var inside ApiKeyAuth; there
-            # is no baked-in host. The get_token() call below triggers the
-            # download. ApiKeyAuth mirrors the ContextAuth surface
-            # (get_token/aget_token/attach/invalidate) so the rest of the
-            # adapter treats it identically.
-            self._auth = ApiKeyAuth(
-                secrets_api_key, secret_server_url=secrets_url or None
-            )
-        else:
-            raise ValueError(
-                "ClaudeAdapter requires credentials. Pass auth=ContextAuth(...), "
-                "inline private_key+consumer_key+subject+login_url, or "
-                "secrets_api_key= to fetch them from the secrets server."
-            )
+        # Session managers, keyed (session_id, owner, connection key), in
+        # first-use order; kept until end_session() / release() / close().
+        self._sessions: dict[tuple[str, str, str], Any] = {}
 
-        # owner_type defaults to the auth class's advertised value (individual
-        # for service-account auth, employee for interactive user auth) when the
-        # caller doesn't pass one explicitly.
-        self._owner_type = (
-            self._owner_type_override
-            if self._owner_type_override is not None
-            else getattr(self._auth, "default_owner_type", "individual")
+        if http_observer and not use_async:
+            logger.warning(
+                "http_observer is only supported in async mode (use_async=True); ignoring."
+            )
+        self._event_hooks = (
+            self._make_event_hooks() if (http_observer and use_async) else None
         )
 
-        # The SDK performs the JWT → CDP exchange here and discovers base_url +
-        # the initial token from it; the clients are then attach()-ed so future
-        # refreshes propagate automatically. The synchronous exchange works for
-        # both sync and async adapter modes (the underlying refresh/401-retry
-        # then runs in the right mode via the auth= kwarg the clients carry).
-        api_key, base_url = self._auth.get_token()
-        self._base_url = base_url
-
-        # Claude-specific: transcript parsing. The transformer's owner is only a
-        # FALLBACK — the real end-user owner is threaded per turn via
-        # _extract_turn(owner_id=...) so a shared, multi-user adapter attributes
-        # each user's messages correctly.
-        self._parser = TranscriptParser()
-        self._transformer = RecordTransformer(agent_id, owner_id)
-
-        # Internal session cache: session_id → SessionManager
-        self._sessions: dict[str, Any] = {}
-
-        # Shared clients (one pair for all sessions)
-        if use_async:
-            import httpx
-
-            event_hooks = self._make_event_hooks() if http_observer else None
-            # Inject httpx clients pre-wired with observability hooks via the
-            # clients' documented `client=` seam. The SDK clients own these and
-            # close them in their own close().
-            ingest_http = httpx.AsyncClient(timeout=10.0, event_hooks=event_hooks) if event_hooks else None
-            retrieve_http = httpx.AsyncClient(timeout=10.0, event_hooks=event_hooks) if event_hooks else None
-            self._ingestion_client = AsyncIngestionClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace,
-                client=ingest_http, auth=self._auth,
-            )
-            self._retrieval_client = AsyncRetrievalClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace,
-                client=retrieve_http, auth=self._auth,
-            )
-            # We injected these httpx clients, so the SDK clients won't close
-            # them (owns_client=False). Track them to close in our own close().
-            self._owned_http_clients = [c for c in (ingest_http, retrieve_http) if c is not None]
-        else:
-            if http_observer:
-                logger.warning(
-                    "http_observer is only supported in async mode (use_async=True); ignoring."
-                )
-            self._ingestion_client = IngestionClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace,
-                auth=self._auth,
-            )
-            self._retrieval_client = RetrievalClient(
-                base_url=base_url, api_key=api_key, dataspace=dataspace,
-                auth=self._auth,
-            )
-            self._owned_http_clients = []
-
-        # Keep both clients' tokens in sync with ContextAuth refreshes.
-        self._auth.attach(self._ingestion_client)
-        self._auth.attach(self._retrieval_client)
+        # One connection per per-call auth
+        # (agentic_context._connections.AdapterConnections), opened on first
+        # use; in async mode they share one cookie-free HTTP client, wired
+        # with the observer's event hooks when there is one.
+        self._conns = AdapterConnections(
+            _NAME,
+            use_async=use_async,
+            dataspace=dataspace,
+            owner_type=owner_type,
+            on_close=(
+                self._close_connection_managers if use_async
+                else self._close_connection_managers_sync
+            ),
+            last_session=self._last_session_of,
+            http_factory=lambda: shared_http_client(self._event_hooks),
+        )
+        self._users = self._conns.users
 
     # ─── Observability (HTTP event hooks) ─────────────────────────
 
@@ -455,6 +373,9 @@ class ClaudeAdapter:
         - ``{"phase": "request",  callId, method, url, requestBody, timestamp}``
         - ``{"phase": "response", callId, method, url, status, latencyMs,
           responseBody, timestamp}`` (on transport error: ``{..., error}``)
+
+        Both carry ``ownerId``: the owner the call's auth resolved to
+        (``xid``, or a signed-in user's ``user_id``).
 
         ``callId`` ties a request to its response. ``url`` is the path only
         (query string dropped) so tokens/ids in params don't leak to the UI.
@@ -478,6 +399,7 @@ class ClaudeAdapter:
             await _emit({
                 "phase": "request",
                 "callId": request.extensions["am_call_id"],
+                "ownerId": owner_of_request(request),
                 "method": request.method,
                 "url": str(request.url.copy_with(query=None)),
                 "requestBody": self._decode_body(getattr(request, "content", None)),
@@ -502,6 +424,7 @@ class ClaudeAdapter:
             await _emit({
                 "phase": "response",
                 "callId": call_id,
+                "ownerId": owner_of_request(request),
                 "method": request.method,
                 "url": str(request.url.copy_with(query=None)),
                 "status": response.status_code,
@@ -545,7 +468,7 @@ class ClaudeAdapter:
         except Exception:
             return None
 
-    # ─── Session Management (internal) ────────────────────────────
+    # ─── Agent participant label (internal) ───────────────────────
 
     def _resolve_agent_participant_variable(self) -> dict[str, Any]:
         """Beacon ``AiAgentParticipant`` block for a new manager: the caller's
@@ -556,58 +479,192 @@ class ClaudeAdapter:
             return dict(self._agent_participant_variable)
         return {**_AGENT_PARTICIPANT_VARIABLE, "AiAgentApiName": self.agent_id}
 
-    def _get_or_create_manager(
-        self, session_id: str, owner_id: str | None = None,
-    ) -> Any:
-        """Get or create a SessionManager for this session_id.
+    # ─── Connections (one per per-call auth) ──────────────────────
 
-        A ``session_id`` is bound to one owner for the lifetime of this
-        adapter. If a caller passes an explicit ``owner_id`` that disagrees
-        with the cached binding, refuse the call — reusing a conversation id
-        across owners would attribute one user's transcript to another.
+    def _check_open(self) -> None:
+        self._conns.check_open()
+
+    def _last_session_of(self, owner: str) -> str | None:
+        """Where a ``session_id=None`` call goes: ``owner``'s most recently
+        written session — never another owner's.
+
+        Only writes count (``start_session``, ``push``, ``ingest``, the Stop
+        hook), so a session only read is not picked up.
         """
-        if session_id in self._sessions:
-            manager = self._sessions[session_id]
-            cached_owner = getattr(manager, "_owner_id", None)
-            if owner_id and cached_owner and owner_id != cached_owner:
-                raise ValueError(
-                    f"session_id {session_id!r} is already bound to owner "
-                    f"{cached_owner!r}; refusing to serve owner {owner_id!r}. "
-                    "Session ids must not be reused across owners."
-                )
+        for sid, written_by in reversed(self._written.items()):
+            if written_by == owner:
+                return sid
+        return None
+
+    def _claim(self, session_id: str | None, owner: str) -> None:
+        """One session serves one owner: record ``owner`` for ``session_id``
+        on first use; a different owner later raises ``ValueError``."""
+        if not session_id:
+            return
+        check_session_owner(session_id, self._session_owners.get(session_id), owner, _NAME)
+        self._session_owners[session_id] = owner
+
+    async def _resolve(
+        self, session_id: str | None, owner_id: str | None, auth: Any,
+        *, last_session: bool = True,
+    ) -> tuple[str | None, str, Connection]:
+        """Resolve a call's (session, owner, connection) and claim the session."""
+        sid, owner, conn = await self._conns.resolve(
+            session_id, owner_id, auth, last_session=last_session,
+        )
+        self._claim(sid, owner)
+        return sid, owner, conn
+
+    def _resolve_sync(
+        self, session_id: str | None, owner_id: str | None, auth: Any,
+    ) -> tuple[str | None, str, Connection]:
+        sid, owner, conn = self._conns.resolve_sync(session_id, owner_id, auth)
+        self._claim(sid, owner)
+        return sid, owner, conn
+
+    def _note_write(self, session_id: str, owner: str) -> None:
+        """``session_id`` is now ``owner``'s most recently written session."""
+        self._written[session_id] = owner
+        self._written.move_to_end(session_id)
+
+    def _forget_session(self, session_id: str) -> list[Any]:
+        """Drop ``session_id``'s per-session state; return its managers to close.
+
+        Kept on purpose: ``_attached_blocks`` is keyed by Claude's
+        conversation id, not the session, and is bounded by
+        ``_MAX_TRACKED_CONVERSATIONS``.
+        """
+        self._sessions_opened.discard(session_id)
+        self._written.pop(session_id, None)
+        self._session_owners.pop(session_id, None)
+        self._pack_catalog.prompt.forget(session_id)
+        keys = [k for k in self._sessions if k[0] == session_id]
+        return [self._sessions.pop(k) for k in keys]
+
+    async def end_session(self, session_id: str) -> None:
+        """Close and forget ``session_id``'s managers and per-session state.
+
+        Call it when a conversation ends: the adapter keeps every session's
+        state until then (or until :meth:`release` / :meth:`close`), so a
+        long-running adapter serving many sessions grows without it. Pending
+        deliveries drain first. A later turn on the session starts fresh
+        (Beacon treats the repeated create as success). No-op for a session
+        the adapter never saw. Leaves the auths open: the app releases an
+        auth (:meth:`release`) when that user is done. Works in both modes.
+        """
+        managers = self._forget_session(session_id)
+        if self._use_async:
+            await self._close_managers(managers)
+        else:
+            self._close_managers_sync(managers)
+
+    def end_session_sync(self, session_id: str) -> None:
+        """Synchronous :meth:`end_session`, for a ``use_async=False`` adapter."""
+        if self._use_async:
+            raise RuntimeError(
+                "ClaudeAdapter.end_session_sync() is for use_async=False adapters; "
+                "use `await adapter.end_session(session_id)`."
+            )
+        self._close_managers_sync(self._forget_session(session_id))
+
+    async def _close_managers(self, managers: list[Any]) -> None:
+        for mgr in managers:
+            try:
+                await mgr.close()
+            except Exception:
+                logger.exception("[Claude] session manager close failed; continuing")
+
+    @staticmethod
+    def _close_managers_sync(managers: list[Any]) -> None:
+        for mgr in managers:
+            try:
+                mgr.close()
+            except Exception:
+                logger.exception("[Claude] session manager close failed; continuing")
+
+    def _pop_managers(self, conn_key: str) -> list[Any]:
+        keys = [k for k in self._sessions if k[2] == conn_key]
+        return [self._sessions.pop(k) for k in keys]
+
+    async def _close_connection_managers(self, conn: Connection) -> None:
+        """on_close: close the session managers on ``conn`` (draining their
+        deliveries) before its clients close. Marks ``conn`` closed first, so
+        no call builds a new manager on it meanwhile."""
+        conn.closed = True
+        await self._close_managers(self._pop_managers(conn.key))
+
+    def _close_connection_managers_sync(self, conn: Connection) -> None:
+        conn.closed = True
+        self._close_managers_sync(self._pop_managers(conn.key))
+
+    async def release(self, auth: PerCallAuth) -> None:
+        """Close one end user's connection (e.g. on sign-out, or when the app
+        is done with that user).
+
+        Closes the connection's session managers (draining their pending
+        deliveries) and clients, and detaches them from ``auth``. Unknown
+        auths and repeat calls are no-ops. Release is
+        final for this ``auth`` object: a later call with it raises
+        ``RuntimeError``, and hooks and tools built with it skip their Beacon
+        reads/writes (logged) without a new token exchange. The user's next
+        visit needs a new auth. Works in both modes.
+        """
+        await self._conns.release(auth)
+
+    def release_sync(self, auth: PerCallAuth) -> None:
+        """Synchronous :meth:`release`, for a ``use_async=False`` adapter."""
+        self._conns.release_sync(auth)
+
+    # ─── Session Management (internal) ────────────────────────────
+
+    def _get_or_create_manager(
+        self, session_id: str, owner: str, conn: Connection, *, keep: bool = True,
+    ) -> Any:
+        """Get or create the SessionManager for ``session_id`` on ``conn``.
+
+        The caller resolved the call (``self._conns.resolve``). ``keep=False``
+        builds a manager that isn't kept (a read on a session nothing wrote).
+        """
+        if not session_id:
+            raise ValueError(
+                f"{_NAME}: session_id is required: this owner has no written "
+                "session to fall back to; pass session_id="
+            )
+        check_live(conn, _NAME)
+        key = (session_id, owner, conn.key)
+        manager = self._sessions.get(key)
+        if manager is not None:
             return manager
 
-        resolved_owner = owner_id or self._owner_id
-
-        if self._use_async:
-            manager = AsyncSessionManager(
-                self._ingestion_client,
-                agent_id=self.agent_id,
-                owner_id=resolved_owner,
-                owner_type=self._owner_type,
-                session_id=session_id,
-                retrieval_client=self._retrieval_client,
-                agent_participant_variable=self._resolve_agent_participant_variable(),
-            )
-        else:
-            manager = SessionManager(
-                self._ingestion_client,
-                agent_id=self.agent_id,
-                owner_id=resolved_owner,
-                owner_type=self._owner_type,
-                session_id=session_id,
-                retrieval_client=self._retrieval_client,
-                agent_participant_variable=self._resolve_agent_participant_variable(),
-            )
-
-        self._sessions[session_id] = manager
-        logger.debug("Created session manager for %s", session_id[:8])
+        manager_cls = AsyncSessionManager if self._use_async else SessionManager
+        manager = manager_cls(
+            conn.ingest,
+            agent_id=self.agent_id,
+            owner_id=owner,
+            owner_type=conn.owner_type,
+            session_id=session_id,
+            retrieval_client=conn.retrieval,
+            agent_participant_variable=self._resolve_agent_participant_variable(),
+        )
+        if keep:
+            self._sessions[key] = manager
+            logger.debug("Created session manager for %s", session_id[:8])
         return manager
+
+    def _read_manager(self, session_id: str, owner: str, conn: Connection) -> Any:
+        """The manager a read runs on: the kept one if a write made it, else a
+        throwaway (a read alone keeps nothing, so nothing has to drop it)."""
+        return self._get_or_create_manager(session_id, owner, conn, keep=False)
 
     # ─── Public API: Lifecycle ────────────────────────────────────
 
     async def start_session(
-        self, session_id: str, *, owner_id: str | None = None, title: str = "",
+        self,
+        session_id: str,
+        *,
+        owner_id: str | None = None,
+        title: str = "",
+        auth: PerCallAuth | None = None,
     ) -> dict[str, str]:
         """Optional — eagerly create session in Beacon.
 
@@ -616,92 +673,136 @@ class ClaudeAdapter:
         lazy — this is not required.
 
         409 (already exists) is treated as success — returning users just work.
+        Runs on ``auth``'s connection (required; see the class docstring for
+        how it picks the owner).
         """
-        manager = self._get_or_create_manager(session_id, owner_id)
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
+        manager = self._get_or_create_manager(sid, owner, conn)
+        self._note_write(sid, owner)
         if self._use_async:
-            return await manager.create_session(session_id, title=title)
-        else:
-            return manager.create_session(session_id, title=title)
+            return await manager.create_session(sid, title=title)
+        return manager.create_session(sid, title=title)
 
     # ─── Public API: Retrieval ────────────────────────────────────
 
     async def get_context(
-        self, session_id: str | None = None, *, owner_id: str | None = None,
+        self,
+        session_id: str | None = None,
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> dict[str, Any] | None:
-        """Get context for a session. Best-effort — returns None on error.
+        """Get context for a session.
 
-        If session_id is None, uses the most recently accessed session.
+        If session_id is None, uses the most recently written session of the
+        owner ``auth`` resolves to — never another owner's — and returns
+        ``None`` when that owner has none.
 
-        owner_id only matters for a *cold* call — a session_id this adapter
-        has not seen before (no prior hooks()/start_session()). In that case
-        it scopes the new manager to the right owner instead of falling back
-        to the adapter default. For a warm session it is ignored (the existing
-        manager already carries its owner). Pass it in multi-user apps to be
-        safe.
+        ``auth`` is required and picks the owner: ``xid`` for a
+        ``ContextAuth`` / ``ApiKeyAuth`` (``owner_id`` ignored), the signed-in
+        user for a ``UserContextAuth`` (``owner_id``, if given, must match).
+        The read runs on that auth's connection.
+
+        Raises ``ValueError`` without ``auth=``, for a mismatched ``owner_id``
+        or for a session that belongs to another owner, and ``RuntimeError``
+        for a released auth or a closed adapter — all before any Beacon call.
+        The Beacon read itself is best-effort: a failed read is logged and
+        returns ``None``.
         """
-        sid = session_id or self._last_session_id
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
         if not sid:
             return None
-        manager = self._get_or_create_manager(sid, owner_id)
+        manager = self._read_manager(sid, owner, conn)
         if self._use_async:
             return await manager.get_context()
         else:
             return manager.get_context()
 
     async def get_session(
-        self, session_id: str | None = None, *, owner_id: str | None = None,
+        self,
+        session_id: str | None = None,
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> dict[str, Any] | None:
         """Get full session data (messages, metadata).
 
-        ``owner_id`` behaves as in :meth:`get_context` — only used to scope a
-        cold (previously-unseen) session; ignored for a warm one.
+        ``session_id`` / ``owner_id`` / ``auth`` and the errors raised behave
+        as in :meth:`get_context`.
         """
-        sid = session_id or self._last_session_id
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
         if not sid:
             return None
-        manager = self._get_or_create_manager(sid, owner_id)
+        manager = self._read_manager(sid, owner, conn)
         if self._use_async:
             return await manager.get_session()
         else:
             return manager.get_session()
 
     async def list_sessions(
-        self, owner_id: str | None = None,
+        self,
+        owner_id: str | None = None,
+        *,
+        auth: PerCallAuth | None = None,
     ) -> list[dict[str, Any]]:
         """List all sessions/conversations for an owner.
 
         Args:
-            owner_id: Owner to scope the listing to. Defaults to the adapter's
-                default owner. Always pass the current end-user's owner_id in a
-                multi-user app — this adapter is a single process-wide instance
-                shared across users, so an unscoped call would return other
-                users' conversations.
+            owner_id: Ignored for a ``ContextAuth`` / ``ApiKeyAuth`` (the owner
+                is its ``xid``); must match a ``UserContextAuth``'s user.
+            auth: Required. Lists the conversations of the owner it resolves
+                to, on its connection.
 
-        Returns the conversations for that owner (empty list on error).
+        Returns the conversations for that owner (empty list on a Beacon error).
         """
-        resolved_owner = owner_id or self._owner_id
-        # Call the shared retrieval client directly with the resolved owner,
-        # rather than routing through an arbitrary cached SessionManager (whose
-        # owner could be a different user).
+        _, owner, conn = await self._resolve(
+            None, owner_id, auth, last_session=False,
+        )
+        # Call the connection's retrieval client directly with the resolved
+        # owner, rather than routing through an arbitrary cached SessionManager
+        # (whose owner could be a different user).
         try:
             if self._use_async:
-                return await self._retrieval_client.list_conversations(
-                    resolved_owner, self.agent_id, owner_type=self._owner_type,
+                return await conn.retrieval.list_conversations(
+                    owner, self.agent_id, owner_type=conn.owner_type,
                 )
-            return self._retrieval_client.list_conversations(
-                resolved_owner, self.agent_id, owner_type=self._owner_type,
+            return conn.retrieval.list_conversations(
+                owner, self.agent_id, owner_type=conn.owner_type,
             )
         except Exception as e:  # best-effort, never raise to the caller
             logger.warning(
                 "list_sessions failed for owner=%s (best-effort, returning []): %s",
-                resolved_owner, e,
+                owner, e,
             )
             return []
 
     # ─── Public API: Ingestion ────────────────────────────────────
 
+    @staticmethod
+    def _has_transcript(input_data: Any) -> bool:
+        """A Stop hook input that names a transcript and a Claude conversation."""
+        return (
+            isinstance(input_data, dict)
+            and bool(input_data.get("transcript_path"))
+            and bool(input_data.get("session_id"))
+        )
+
+    def _turn_records(
+        self, session_id: str, input_data: dict, owner: str,
+    ) -> list[Record]:
+        # Callers check _has_transcript(input_data) first.
+        return self._extract_turn(
+            input_data["transcript_path"], session_id,
+            input_data.get("last_assistant_message", ""), owner_id=owner,
+        )
+
     async def push(
-        self, session_id: str, input_data: dict, *, owner_id: str | None = None,
+        self,
+        session_id: str | None,
+        input_data: dict,
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> None:
         """Push one turn's transcript to Beacon.
 
@@ -709,29 +810,22 @@ class ClaudeAdapter:
         triggers conversation + session creation.
 
         Args:
-            session_id: The Beacon session to push to.
+            session_id: The Beacon session to push to. ``None`` falls back to
+                the owner's most recently written session (``ValueError`` if
+                they have none).
             input_data: Claude Agent SDK Stop hook input_data dict.
-            owner_id: The end-user this turn belongs to. Only needed to scope a
-                *cold* session (one never seen via hooks/start_session); for a
-                warm session the cached manager already carries its owner and
-                that owner is used. The Stop hook passes the same owner it was
-                wired with, so user messages are attributed correctly.
+            owner_id: Ignored for a ``ContextAuth`` / ``ApiKeyAuth``; must
+                match a ``UserContextAuth``'s user.
+            auth: Required. The turn is posted on its connection and user
+                messages are attributed to the owner it resolves to.
         """
-        transcript_path = input_data.get("transcript_path", "")
-        sdk_session_id = input_data.get("session_id", "")
-        last_message = input_data.get("last_assistant_message", "")
-
-        if not transcript_path or not sdk_session_id:
+        if not self._has_transcript(input_data):
             return
-
-        manager = self._get_or_create_manager(session_id, owner_id)
-        # Attribute user messages to this session's owner (from the manager, so a
-        # warm session's owner wins over any stale param). Never the process-wide
-        # constructor default in a multi-user app.
-        resolved_owner = getattr(manager, "_owner_id", None) or owner_id or self._owner_id
-        records = self._extract_turn(
-            transcript_path, session_id, last_message, owner_id=resolved_owner,
-        )
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
+        manager = self._get_or_create_manager(sid, owner, conn)
+        self._note_write(sid, owner)
+        # Attribute user messages to the owner this call resolved.
+        records = self._turn_records(sid, input_data, owner)
         if records:
             if self._use_async:
                 await manager.ingest(records)
@@ -739,17 +833,25 @@ class ClaudeAdapter:
                 manager.ingest(records)
 
     async def ingest(
-        self, session_id: str, records: list[Record], *, owner_id: str | None = None,
+        self,
+        session_id: str | None,
+        records: list[Record],
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> None:
         """Ingest records directly into a session.
 
         Args:
-            owner_id: Only used to scope a cold session (see :meth:`push`); the
-                records you pass already carry their own participant_ids.
+            session_id / owner_id / auth: Pick the session, owner and
+                connection as in :meth:`push` (``auth`` required);
+                the records you pass already carry their own participant_ids.
         """
         if not records:
             return
-        manager = self._get_or_create_manager(session_id, owner_id)
+        sid, owner, conn = await self._resolve(session_id, owner_id, auth)
+        manager = self._get_or_create_manager(sid, owner, conn)
+        self._note_write(sid, owner)
         if self._use_async:
             await manager.ingest(records)
         else:
@@ -859,6 +961,8 @@ class ClaudeAdapter:
         self,
         session_id: str | None = None,
         owner_id: str | None = None,
+        *,
+        auth: PerCallAuth | None = None,
     ) -> Any:
         """Return a Claude Agent SDK MCP tool that pulls cross-session memory on demand.
 
@@ -872,21 +976,27 @@ class ClaudeAdapter:
 
             options = ClaudeAgentOptions(
                 model="claude-sonnet-4-20250514",
-                mcp_servers={"context": adapter.mcp_server(session_id, owner_id)},
+                mcp_servers={"context": adapter.mcp_server(session_id, auth=auth)},
                 allowed_tools=["mcp__context__recall_customer_context"],
-                hooks=adapter.hooks(session_id, owner_id),
+                hooks=adapter.hooks(session_id, auth=auth),
             )
 
-        The tool resolves the owner/session bound here (or the adapter's
-        last-accessed session when ``session_id`` is omitted — the quick-start,
+        The tool resolves the owner/session bound here (or the
+        owner's last-written session when ``session_id`` is omitted — the quick-start,
         single-session case), so the LLM never has to supply a customer ID.
+
+        ``auth`` (required) picks the owner and connection, resolved on each
+        call; ``owner_id`` is ignored for a ``ContextAuth`` / ``ApiKeyAuth``.
         """
         _require_sdk("make_context_retrieval_tool")
         from claude_agent_sdk import tool
 
+        self._check_open()
         adapter = self
         bound_session = session_id
         bound_owner = owner_id
+        bound_auth = require_auth(auth, _NAME)
+        self._users.check_usable(bound_auth)
 
         @tool(
             "recall_customer_context",
@@ -902,9 +1012,25 @@ class ClaudeAdapter:
         )
         async def recall_customer_context(args: dict) -> dict:
             topic = args.get("topic", "") or ""
-            context = await adapter.get_context(
-                bound_session, owner_id=bound_owner,
-            )
+            context = None
+            sid, owner = bound_session, bound_owner
+            try:
+                # No owner / connection, or another owner's session
+                # (ValueError), or a released auth (RuntimeError): no context.
+                sid, owner, conn = await adapter._resolve(
+                    bound_session, bound_owner, bound_auth,
+                )
+                if sid:
+                    manager = adapter._read_manager(sid, owner, conn)
+                    if adapter._use_async:
+                        context = await manager.get_context()
+                    else:
+                        context = manager.get_context()
+            except (ValueError, RuntimeError) as e:
+                logger.warning(
+                    "[Claude] recall_customer_context: no connection for "
+                    "this call (no context): %s", e,
+                )
             # Audit the on-demand memory read so the tool path is traced like the
             # adapter injection path (see hooks.UserPromptSubmit). We log only a
             # has_context bool — never the retrieved payload.
@@ -912,8 +1038,8 @@ class ClaudeAdapter:
             logger.info(
                 "[Claude] recall_customer_context: owner=%r session_id=%r "
                 "topic=%r → has_context=%s",
-                bound_owner or adapter._owner_id,
-                bound_session or adapter._last_session_id,
+                owner,
+                sid,
                 topic,
                 has_context,
             )
@@ -930,6 +1056,7 @@ class ClaudeAdapter:
         *,
         param_defaults: dict[str, Any] | None = None,
         timeout: float | None = CONTEXT_PACK_TIMEOUT_S,
+        auth: PerCallAuth | None = None,
     ) -> Any:
         """Return a Claude Agent SDK MCP tool that retrieves a named CONTEXT PACK.
 
@@ -953,9 +1080,9 @@ class ClaudeAdapter:
             server = create_sdk_mcp_server(
                 name="context", version="1.0.0",
                 tools=[
-                    adapter.make_context_retrieval_tool(session_id, owner_id),
+                    adapter.make_context_retrieval_tool(session_id, auth=auth),
                     adapter.make_get_context_pack_tool(
-                        session_id, owner_id, param_defaults={"region": "US"},
+                        session_id, param_defaults={"region": "US"}, auth=auth,
                     ),
                 ],
             )
@@ -966,10 +1093,10 @@ class ClaudeAdapter:
                     "mcp__context__recall_customer_context",
                     "mcp__context__get_context_pack",
                 ],
-                hooks=adapter.hooks(session_id, owner_id, system_prompt=MY_PROMPT),
+                hooks=adapter.hooks(session_id, system_prompt=MY_PROMPT, auth=auth),
             )
 
-        It resolves the owner/session bound here (or the adapter's last-accessed
+        It resolves the owner/session bound here (or the owner's last-written
         session when ``session_id`` is omitted), so the LLM never supplies an owner
         — ``owner_id`` is bound server-side and never taken from the model.
 
@@ -981,6 +1108,8 @@ class ClaudeAdapter:
                 omitted.
             timeout: per-call HTTP timeout for the pack POST; defaults
                 to :data:`agentic_context.CONTEXT_PACK_TIMEOUT_S`.
+            auth: required. The pack is read on its connection (owner = what
+                it resolves to), resolved on each call.
 
         The tool is best-effort: it NEVER raises. Beyond ``invalid_pack`` it
         returns ``{"status": "ok", "context": {...}}`` on success, or
@@ -994,9 +1123,12 @@ class ClaudeAdapter:
 
         import json as _json
 
+        self._check_open()
         adapter = self
         bound_session = session_id
         bound_owner = owner_id
+        bound_auth = require_auth(auth, _NAME)
+        self._users.check_usable(bound_auth)
         defaults = dict(param_defaults or {})
 
         @tool(
@@ -1079,27 +1211,6 @@ class ClaudeAdapter:
                         ),
                     })
 
-            # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when the
-            # model omits ``context_pack_version`` and the cached catalog has one
-            # for this pack, fill it in. Keeps versioning working even if the
-            # model drops the argument on a retry or forgets the MUST.
-            if context_pack_version is None:
-                context_pack_version = adapter._pack_versions.get(context_pack_id)
-
-            allowed = adapter._allowed_pack_ids
-
-            if context_pack_id not in allowed:
-                logger.info("[Claude] get_context_pack: invalid pack id %r", context_pack_id)
-                return wrap({
-                    "status": "invalid_pack",
-                    "context_pack_id": context_pack_id,
-                    "valid_pack_ids": sorted(allowed),
-                    "message": (
-                        f"'{context_pack_id}' is not an available context pack. "
-                        f"Valid pack ids: {', '.join(sorted(allowed))}."
-                    ),
-                })
-
             def not_ready(reason: str) -> dict:
                 logger.info("[Claude] get_context_pack: %r → not_ready (%s)", context_pack_id, reason)
                 return {
@@ -1119,15 +1230,42 @@ class ClaudeAdapter:
             if not adapter._use_async:
                 return wrap(not_ready("pack read requires async mode (use_async=True)"))
 
-            # Resolve this turn's conversation/owner the same way recall_customer_context
-            # does; any missing piece → best-effort not_ready.
-            sid = bound_session or adapter._last_session_id
+            # Resolve this turn's conversation/owner/connection the same way
+            # recall_customer_context does; any missing piece → best-effort
+            # not_ready. The pack id is checked against the adapter's
+            # (per-agent) catalog.
+            try:
+                sid, owner, conn = await adapter._resolve(
+                    bound_session, bound_owner, bound_auth,
+                )
+            except (ValueError, RuntimeError) as e:
+                logger.warning(
+                    "[Claude] get_context_pack: no connection for this call: %s", e,
+                )
+                return wrap(not_ready(f"no connection for this turn: {type(e).__name__}"))
             if not sid:
                 return wrap(not_ready("no active conversation for this turn"))
-            manager = adapter._get_or_create_manager(sid, bound_owner)
-            resolved_owner = getattr(manager, "_owner_id", None) or adapter._owner_id
-            if not resolved_owner:
-                return wrap(not_ready("no owner for this turn"))
+            catalog = adapter._pack_catalog
+
+            # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when the
+            # model omits ``context_pack_version`` and the catalog has
+            # one for this pack, fill it in. Keeps versioning working even if
+            # the model drops the argument on a retry or forgets the MUST.
+            if context_pack_version is None:
+                context_pack_version = catalog.pack_versions.get(context_pack_id)
+
+            allowed = catalog.pack_ids
+            if context_pack_id not in allowed:
+                logger.info("[Claude] get_context_pack: invalid pack id %r", context_pack_id)
+                return wrap({
+                    "status": "invalid_pack",
+                    "context_pack_id": context_pack_id,
+                    "valid_pack_ids": sorted(allowed),
+                    "message": (
+                        f"'{context_pack_id}' is not an available context pack. "
+                        f"Valid pack ids: {', '.join(sorted(allowed))}."
+                    ),
+                })
 
             # owner_id is bound server-side from the resolved owner — never taken
             # from the model. Blank parameter values are omitted so a data need
@@ -1139,13 +1277,13 @@ class ClaudeAdapter:
                 context_pack_id, sorted(params), context_pack_version,
             )
             try:
-                payload = await adapter._retrieval_client.get_context_pack(
+                payload = await conn.retrieval.get_context_pack(
                     sid,
-                    resolved_owner,
+                    owner,
                     adapter.agent_id,
                     context_pack_id,
                     params=params,
-                    owner_type=adapter._owner_type,
+                    owner_type=conn.owner_type,
                     context_pack_version=context_pack_version,
                     timeout=timeout,
                 )
@@ -1177,11 +1315,11 @@ class ClaudeAdapter:
                 # unpinned instead of re-sending the stale version.
                 latest = mismatch["version"]
                 if isinstance(latest, int) and not isinstance(latest, bool):
-                    adapter._pack_versions[context_pack_id] = latest
+                    catalog.pack_versions[context_pack_id] = latest
                 else:
-                    adapter._pack_versions.pop(context_pack_id, None)
-                adapter._allowed_context_pack_list = patch_pack_version_in_catalog(
-                    adapter._allowed_context_pack_list, context_pack_id, latest,
+                    catalog.pack_versions.pop(context_pack_id, None)
+                catalog.pack_list = patch_pack_version_in_catalog(
+                    catalog.pack_list, context_pack_id, latest,
                 )
                 return wrap({
                     "status": "version_expired",
@@ -1207,6 +1345,8 @@ class ClaudeAdapter:
         self,
         session_id: str | None = None,
         owner_id: str | None = None,
+        *,
+        auth: PerCallAuth | None = None,
     ) -> list[Any]:
         """SDK-provided MCP tools for this adapter.
 
@@ -1223,11 +1363,13 @@ class ClaudeAdapter:
           hook); calls made before the catalog arrives return ``invalid_pack``.
 
         Kept separate from :meth:`mcp_server` so integrators can compose their
-        own MCP server alongside their tools if they prefer.
+        own MCP server alongside their tools if they prefer. ``auth=``
+        (required) binds both tools to one end user (see
+        :meth:`make_context_retrieval_tool`).
         """
         return [
-            self.make_context_retrieval_tool(session_id, owner_id),
-            self.make_get_context_pack_tool(session_id, owner_id),
+            self.make_context_retrieval_tool(session_id, owner_id, auth=auth),
+            self.make_get_context_pack_tool(session_id, owner_id, auth=auth),
         ]
 
     def mcp_server(
@@ -1236,27 +1378,36 @@ class ClaudeAdapter:
         owner_id: str | None = None,
         *,
         name: str = "context",
+        auth: PerCallAuth | None = None,
     ) -> Any:
         """Batteries-included MCP server exposing the SDK's on-demand memory tools.
 
         Splat into ``ClaudeAgentOptions(mcp_servers=...)`` and allow the tool::
 
             options = ClaudeAgentOptions(
-                mcp_servers={"context": adapter.mcp_server(session_id, owner_id)},
+                mcp_servers={"context": adapter.mcp_server(session_id, auth=auth)},
                 allowed_tools=["mcp__context__recall_customer_context"],
-                hooks=adapter.hooks(session_id, owner_id),
+                hooks=adapter.hooks(session_id, auth=auth),
             )
 
         The exposed tool name on the wire is ``mcp__<name>__recall_customer_context``
-        (default ``name="context"``).
+        (default ``name="context"``). ``auth=`` (required) binds the tools to
+        one end user (see :meth:`make_context_retrieval_tool`).
         """
         _require_sdk("mcp_server")
         from claude_agent_sdk import create_sdk_mcp_server
-        return create_sdk_mcp_server(
+        server = create_sdk_mcp_server(
             name=name,
             version="1.0.0",
-            tools=self.default_tools(session_id, owner_id),
+            tools=self.default_tools(session_id, owner_id, auth=auth),
         )
+        instance = server.get("instance") if isinstance(server, dict) else None
+        if instance is not None:
+            try:
+                instance._agentic_context_adapter = self  # see _owns_server
+            except AttributeError:  # e.g. a __slots__ server: ownership unknown
+                pass
+        return server
 
     def context_system_prompt_guidance(self, *, tool_name: str = "recall_customer_context") -> str:
         """Guidance text teaching the agent *when* to reach for the memory tool.
@@ -1272,7 +1423,7 @@ class ClaudeAdapter:
 
             options = ClaudeAgentOptions(
                 system_prompt=MY_PROMPT + adapter.context_system_prompt_guidance(),
-                mcp_servers={"context": adapter.mcp_server(session_id, owner_id)},
+                mcp_servers={"context": adapter.mcp_server(session_id, auth=auth)},
                 allowed_tools=["mcp__context__recall_customer_context"],
             )
 
@@ -1299,6 +1450,7 @@ class ClaudeAdapter:
         *,
         server_name: str = "context",
         add_system_prompt_guidance: bool = True,
+        auth: PerCallAuth | None = None,
     ) -> Any:
         """Wire memory into a ``ClaudeAgentOptions`` in one call.
 
@@ -1312,7 +1464,9 @@ class ClaudeAdapter:
         - **mcp_servers**: the memory server is added under ``server_name``
           alongside any servers you already registered (no key clobber — if you
           already use that key, a ``ValueError`` is raised so you rename rather
-          than silently lose a server).
+          than silently lose a server). A memory server this adapter installed
+          earlier under another key is dropped (with its allowed tools), so
+          reused options never keep a previous user's server.
         - **allowed_tools**: both SDK-provided tool wire names
           (``mcp__<server_name>__get_context_pack`` and
           ``mcp__<server_name>__recall_customer_context``) are appended — each
@@ -1346,13 +1500,16 @@ class ClaudeAdapter:
         Args:
             options: The ``ClaudeAgentOptions`` to extend. Not mutated.
             session_id: Beacon session for this conversation (as in
-                :meth:`mcp_server` / :meth:`hooks`). Omit for the last-accessed
+                :meth:`mcp_server` / :meth:`hooks`). Omit for the owner's last-written
                 session (quick-start).
-            owner_id: Owner override (defaults to the adapter's owner_id).
+            owner_id: Ignored for a ``ContextAuth`` / ``ApiKeyAuth``; must
+                match a ``UserContextAuth``'s user.
             server_name: Dict key for the memory MCP server; the tool's wire
                 name becomes ``mcp__<server_name>__recall_customer_context``.
             add_system_prompt_guidance: Inject the context-pack instruction
                 via the UserPromptSubmit hook (default True).
+            auth: Required. The server's tools and the hooks run on its
+                connection.
 
         Returns:
             A new ``ClaudeAgentOptions`` with memory wired in.
@@ -1390,13 +1547,21 @@ class ClaudeAdapter:
         pack_wire = f"mcp__{server_name}__get_context_pack"
         recall_wire = f"mcp__{server_name}__recall_customer_context"
         existing_tools = list(getattr(options, "allowed_tools", None) or [])
+        # Drop memory servers installed earlier under another key, as hooks()
+        # drops earlier matchers: reused options must not keep a previous
+        # user's server (and so their recall tool and connection).
+        for key in [k for k, cfg in servers.items() if k != server_name and self._owns_server(cfg)]:
+            del servers[key]
+            existing_tools = [t for t in existing_tools if not t.startswith(f"mcp__{key}__")]
         is_reapply = server_name in servers and pack_wire in existing_tools
         if server_name in servers and not is_reapply:
             raise ValueError(
                 f"apply_to would overwrite an existing MCP server keyed "
                 f"{server_name!r}. Pass a different server_name= so both survive."
             )
-        servers[server_name] = self.mcp_server(session_id, owner_id, name=server_name)
+        servers[server_name] = self.mcp_server(
+            session_id, owner_id, name=server_name, auth=auth,
+        )
 
         # Append both SDK-provided tool wire names (what `default_tools` installs
         # on the server). Skip any that are already present so a double
@@ -1415,10 +1580,13 @@ class ClaudeAdapter:
                 existing_hooks=getattr(options, "hooks", None),
                 inject_context_pack_instruction=add_system_prompt_guidance,
                 system_prompt=getattr(options, "system_prompt", None),
+                auth=auth,
             ),
         )
 
-    async def get_context_pack_instruction(self, session_id: str) -> str:
+    async def get_context_pack_instruction(
+        self, session_id: str, *, auth: PerCallAuth | None = None,
+    ) -> str:
         """Return the context-pack instruction pinned for ``session_id``.
 
         :meth:`hooks` (and so :meth:`apply_to`) already injects this, so most
@@ -1428,8 +1596,19 @@ class ClaudeAdapter:
         (``GET /api/v1/agentic/prompts/system/context_pack_instruction``);
         a miss or failure pins the bundled
         :data:`agentic_context.CONTEXT_PACK_INSTRUCTION` for that session.
+
+        Fetches through ``auth``'s connection and pins per session (the
+        catalog and instruction are per agent). With no ``auth=`` it
+        returns the bundled text without pinning. A released auth raises
+        ``RuntimeError``; a session that belongs to another owner raises
+        ``ValueError``.
         """
-        return await self._context_pack_prompt.get(session_id, self._retrieval_client)
+        conn = await self._conns.read_connection(auth)
+        if conn is None:
+            return CONTEXT_PACK_INSTRUCTION
+        owner = known_owner(auth)
+        self._claim(session_id, owner)
+        return await self._pack_catalog.prompt.get(session_id, conn.retrieval)
 
     # ─── Public API: Hooks ────────────────────────────────────────
 
@@ -1442,6 +1621,7 @@ class ClaudeAdapter:
         existing_hooks: dict[str, list] | None = None,
         inject_context_pack_instruction: bool = True,
         system_prompt: Any = None,
+        auth: PerCallAuth | None = None,
     ) -> dict[str, list]:
         """Return Claude Agent SDK hooks dict for automatic memory integration.
 
@@ -1458,8 +1638,8 @@ class ClaudeAdapter:
         No start_session() call needed.
 
         Usage:
-            adapter = ClaudeAdapter(agent_id=..., owner_id=..., ...)
-            hooks = adapter.hooks(session_id="conv-123", owner_id="user-456")
+            adapter = ClaudeAdapter(agent_id=...)
+            hooks = adapter.hooks(session_id="conv-123", auth=auth)
             options = ClaudeAgentOptions(model=..., hooks=hooks)
             async for msg in query(prompt=user_input, options=options):
                 ...
@@ -1470,7 +1650,7 @@ class ClaudeAdapter:
 
             my_hooks = {"PreToolUse": [...], "Stop": [my_stop_matcher]}
             options = ClaudeAgentOptions(
-                hooks=adapter.hooks("conv-123", "user-456", existing_hooks=my_hooks),
+                hooks=adapter.hooks("conv-123", existing_hooks=my_hooks, auth=auth),
             )
             # Result: PreToolUse → [yours]; Stop → [yours, ours];
             #         UserPromptSubmit → [ours]. The Claude Agent SDK runs every
@@ -1479,7 +1659,11 @@ class ClaudeAdapter:
 
         Args:
             session_id: The Beacon session ID for this conversation.
-            owner_id: Owner override (defaults to adapter's owner_id).
+            owner_id: Ignored for a ``ContextAuth`` / ``ApiKeyAuth``; must
+                match a ``UserContextAuth``'s user.
+            auth: Required. Every callback reads and posts on its connection
+                (owner = what it resolves to), resolved when it fires; the
+                session manager is created on the first one.
             context_formatter: Optional callable(context_payload) → str.
                 Default: formats entries as a human-readable memory block.
             existing_hooks: Optional hooks dict you already pass to
@@ -1504,51 +1688,63 @@ class ClaudeAdapter:
         _require_sdk("hooks")
         from claude_agent_sdk import HookMatcher
 
-        # Ensure manager exists for this session
-        self._get_or_create_manager(session_id, owner_id)
+        self._check_open()
+        user = require_auth(auth, _NAME)
+        self._users.check_usable(user)
+        # One session serves one owner: refuse up front when the owner is
+        # already known (a ContextAuth's xid; a signed-in user after their
+        # first exchange). Each callback checks again when it resolves.
+        early_owner = known_owner(user)
+        if early_owner:
+            check_session_owner(
+                session_id, self._session_owners.get(session_id), early_owner, _NAME,
+            )
 
         formatter = context_formatter or _default_context_formatter
         prompt_text = _system_prompt_text(system_prompt)
 
-        def wants_instruction() -> bool:
-            # The instruction explains the catalog; with no packs it is only cost.
-            return inject_context_pack_instruction and bool(self._allowed_pack_ids)
+        # The connection is resolved each time a callback fires: after
+        # release() a user's hooks skip (release is final for that auth, a
+        # RuntimeError the callback logs before skipping its Beacon read/write).
+        # UserPromptSubmit only reads, so it keeps no manager (and the session
+        # doesn't become the owner's last-written one); Stop writes.
+        async def hook_manager(*, write: bool) -> tuple[Any, Connection, str]:
+            sid, owner, conn = await self._resolve(session_id, owner_id, user)
+            manager = self._get_or_create_manager(sid, owner, conn, keep=write)
+            if write:
+                self._note_write(sid, owner)
+            return manager, conn, owner
 
-        def update_context_pack_list(new_context_pack_list):
-            new_context_pack_id_map = {}
-            new_pack_versions: dict[str, int] = {}
-            for pack in new_context_pack_list["contextPacks"]:
-                pack_id = pack["contextPackId"]
-                entry = {
-                    "description": pack["description"],
-                    "dataNeeds": [
-                        {
-                            "name": need["name"],
-                            "dataNeedDescription": need.get("description") or "",
-                            "parameters": need.get("parameters") or [],
-                        }
-                        for need in pack.get("dataNeeds") or []
-                    ],
+        def hook_manager_sync(*, write: bool) -> tuple[Any, Connection, str]:
+            sid, owner, conn = self._resolve_sync(session_id, owner_id, user)
+            manager = self._get_or_create_manager(sid, owner, conn, keep=write)
+            if write:
+                self._note_write(sid, owner)
+            return manager, conn, owner
+
+        def blocks_for(catalog: _PackCatalog, instruction: str | None) -> list[tuple[str, str]]:
+            """The instruction (when the catalog lists a pack and the system
+            prompt lacks it) and the catalog block."""
+            blocks: list[tuple[str, str]] = []
+            if instruction is not None and not catalog.prompt.present_in(prompt_text, instruction):
+                blocks.append(("instruction", instruction))
+            if catalog.pack_list:
+                blocks.append(("catalog", catalog.pack_list))
+            return blocks
+
+        def wants_instruction(catalog: _PackCatalog) -> bool:
+            # The instruction explains the catalog; with no packs it is only cost.
+            return inject_context_pack_instruction and bool(catalog.pack_ids)
+
+        def hook_output(parts: list[str]) -> dict:
+            if not parts:
+                return {}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": "\n\n".join(parts),
                 }
-                # Surface `version` to the LLM when the server reports one so
-                # it can echo it back on the call as ``context_pack_version``
-                # and recover from ``version_expired``. Only int values are
-                # surfaced; ``null`` means the server has no revision for this
-                # pack and bool is an int subclass so both are guarded out.
-                # Leaking null/bool into the catalog block would satisfy the
-                # "entry includes a `version`" condition in
-                # CONTEXT_PACK_VERSION_GUIDANCE and make the LLM echo a value
-                # the SDK would then reject.
-                version = pack.get("version")
-                if isinstance(version, int) and not isinstance(version, bool):
-                    entry["version"] = version
-                    new_pack_versions[pack_id] = version
-                new_context_pack_id_map[pack_id] = entry
-            self._allowed_pack_ids = set(new_context_pack_id_map)
-            self._allowed_context_pack_list = (
-                f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(new_context_pack_id_map)}"
-            )
-            self._pack_versions = new_pack_versions
+            }
 
         if self._use_async:
             async def on_user_prompt_submit(input_data, tool_use_id, context):
@@ -1560,20 +1756,31 @@ class ClaudeAdapter:
                 and there only at conversation-open. ``"manual"`` never injects
                 from the adapter.
 
-                Pack catalog is refreshed at every conversation-open. The
-                context-pack instruction and catalog are attached once per
+                The pack catalog is refreshed at every conversation-open.
+                The context-pack instruction and catalog are attached once per
                 Claude conversation and again only when their text changes or
                 after a compaction (see ``_blocks_to_attach``).
                 """
+                try:
+                    manager, conn, owner = await hook_manager(write=False)
+                except Exception as e:
+                    # No connection: no context, no catalog, and the session
+                    # stays unopened so a later turn that resolves still seeds.
+                    logger.warning(
+                        "hooks.UserPromptSubmit has no connection [session=%s]: %s",
+                        session_id[:8], e,
+                    )
+                    return {}
                 # Snapshot conversation-open state, then mark this session opened
                 # so the "auto" cadence seeds context exactly once.
                 is_open = session_id not in self._sessions_opened
                 self._sessions_opened.add(session_id)
+                catalog = self._pack_catalog
 
                 parts: list[str] = []
                 try:
                     if self._should_inject_fast_context(session_id, is_open=is_open):
-                        ctx = await self.get_context(session_id)
+                        ctx = await manager.get_context()
                         if ctx:
                             additional = formatter(ctx)
                             if additional:
@@ -1585,37 +1792,29 @@ class ClaudeAdapter:
                     )
                 if is_open:
                     try:
-                        fetched_context_pack_list = await self._retrieval_client.get_context_pack_list(agent_id=self.agent_id)
-                        update_context_pack_list(fetched_context_pack_list)
+                        fetched = await conn.retrieval.get_context_pack_list(agent_id=self.agent_id)
+                        _update_catalog(catalog, fetched)
                     except Exception as e:
                         logger.warning(
                             "hooks.UserPromptSubmit context pack list fetch failed [session=%s]: %s: %s",
                             session_id[:8], type(e).__name__, e,
                         )
-                blocks: list[tuple[str, str]] = []
-                if wants_instruction():
-                    instruction = await self._context_pack_prompt.get(
-                        session_id, self._retrieval_client,
-                    )
-                    if not self._context_pack_prompt.present_in(prompt_text, instruction):
-                        blocks.append(("instruction", instruction))
-                if self._allowed_context_pack_list:
-                    blocks.append(("catalog", self._allowed_context_pack_list))
-                parts.extend(self._blocks_to_attach(input_data, blocks))
-                if parts:
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "UserPromptSubmit",
-                            "additionalContext": "\n\n".join(parts),
-                        }
-                    }
-                return {}
+                instruction = (
+                    await catalog.prompt.get(session_id, conn.retrieval)
+                    if wants_instruction(catalog) else None
+                )
+                parts.extend(self._blocks_to_attach(input_data, blocks_for(catalog, instruction)))
+                return hook_output(parts)
 
             async def on_stop(input_data, tool_use_id, context):
                 """Push transcript to Beacon after turn completes."""
                 self._confirm_attached_blocks(input_data)
                 try:
-                    await self.push(session_id, input_data, owner_id=owner_id)
+                    if self._has_transcript(input_data):
+                        manager, _, owner = await hook_manager(write=True)
+                        records = self._turn_records(session_id, input_data, owner)
+                        if records:
+                            await manager.ingest(records)
                 except Exception as e:
                     logger.warning(
                         "hooks.Stop push failed [session=%s]: %s",
@@ -1630,13 +1829,21 @@ class ClaudeAdapter:
                 (``_should_inject_fast_context``), driven by ``context_mode``,
                 injection into a single ``additionalContext`` string.
                 """
+                try:
+                    manager, conn, owner = hook_manager_sync(write=False)
+                except Exception as e:
+                    logger.warning(
+                        "hooks.UserPromptSubmit has no connection [session=%s]: %s",
+                        session_id[:8], e,
+                    )
+                    return {}
                 is_open = session_id not in self._sessions_opened
                 self._sessions_opened.add(session_id)
+                catalog = self._pack_catalog
 
                 parts: list[str] = []
                 try:
                     if self._should_inject_fast_context(session_id, is_open=is_open):
-                        manager = self._get_or_create_manager(session_id)
                         ctx = manager.get_context()
                         if ctx:
                             additional = formatter(ctx)
@@ -1649,48 +1856,27 @@ class ClaudeAdapter:
                     )
                 if is_open:
                     try:
-                        fetched_context_pack_list = self._retrieval_client.get_context_pack_list(agent_id=self.agent_id)
-                        update_context_pack_list(fetched_context_pack_list)
+                        fetched = conn.retrieval.get_context_pack_list(agent_id=self.agent_id)
+                        _update_catalog(catalog, fetched)
                     except Exception as e:
                         logger.warning(
                             "hooks.UserPromptSubmit context pack list fetch failed [session=%s]: %s: %s",
                             session_id[:8], type(e).__name__, e,
                         )
-                blocks: list[tuple[str, str]] = []
-                if wants_instruction():
-                    instruction = self._context_pack_prompt.get_sync(
-                        session_id, self._retrieval_client,
-                    )
-                    if not self._context_pack_prompt.present_in(prompt_text, instruction):
-                        blocks.append(("instruction", instruction))
-                if self._allowed_context_pack_list:
-                    blocks.append(("catalog", self._allowed_context_pack_list))
-                parts.extend(self._blocks_to_attach(input_data, blocks))
-                if parts:
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "UserPromptSubmit",
-                            "additionalContext": "\n\n".join(parts),
-                        }
-                    }
-                return {}
+                instruction = (
+                    catalog.prompt.get_sync(session_id, conn.retrieval)
+                    if wants_instruction(catalog) else None
+                )
+                parts.extend(self._blocks_to_attach(input_data, blocks_for(catalog, instruction)))
+                return hook_output(parts)
 
             def on_stop(input_data, tool_use_id, context):
                 """Push transcript to Beacon after turn completes."""
                 self._confirm_attached_blocks(input_data)
                 try:
-                    transcript_path = input_data.get("transcript_path", "")
-                    sdk_session_id = input_data.get("session_id", "")
-                    last_message = input_data.get("last_assistant_message", "")
-                    if transcript_path and sdk_session_id:
-                        manager = self._get_or_create_manager(session_id, owner_id)
-                        resolved_owner = (
-                            getattr(manager, "_owner_id", None) or owner_id or self._owner_id
-                        )
-                        records = self._extract_turn(
-                            transcript_path, session_id, last_message,
-                            owner_id=resolved_owner,
-                        )
+                    if self._has_transcript(input_data):
+                        manager, _, owner = hook_manager_sync(write=True)
+                        records = self._turn_records(session_id, input_data, owner)
                         if records:
                             manager.ingest(records)
                 except Exception as e:
@@ -1747,6 +1933,11 @@ class ClaudeAdapter:
             merged.setdefault(event, []).extend(matchers)
         return merged
 
+    def _owns_server(self, config: Any) -> bool:
+        # Same ownership rule as _owns_matcher, for servers from mcp_server().
+        instance = config.get("instance") if isinstance(config, dict) else None
+        return getattr(instance, "_agentic_context_adapter", None) is self
+
     def _owns_matcher(self, matcher: Any) -> bool:
         callbacks = getattr(matcher, "hooks", None) or []
         return any(
@@ -1756,48 +1947,30 @@ class ClaudeAdapter:
     # ─── Public API: Shutdown ─────────────────────────────────────
 
     async def close(self) -> None:
-        """Close all session managers and shared clients."""
-        for sid, manager in list(self._sessions.items()):
-            try:
-                if self._use_async:
-                    await manager.close()
-                else:
-                    manager.close()
-            except Exception as e:
-                logger.warning("Error closing session %s: %s", sid[:8], e)
-        self._sessions.clear()
-        self._context_pack_prompt.clear()
-        with self._attached_lock:
-            self._attached_blocks.clear()
+        """Close every connection (each auth's session managers, then its
+        clients; the shared HTTP client last).
 
-        if self._use_async:
-            await self._retrieval_client.close()
-            await self._ingestion_client.close()
-            # Close httpx clients we injected (SDK clients won't, since we own them).
-            for http_client in self._owned_http_clients:
-                try:
-                    await http_client.aclose()
-                except Exception as e:
-                    logger.debug("Error closing observed httpx client (ignored): %s", e)
-            self._owned_http_clients = []
-        else:
-            self._retrieval_client.close()
-            self._ingestion_client.close()
+        Idempotent. Later calls on the adapter raise ``RuntimeError``.
+        """
+        def prepare() -> None:
+            self._pack_catalog.prompt.clear()
+            with self._attached_lock:
+                self._attached_blocks.clear()
 
-    # ─── Properties ───────────────────────────────────────────────
+        async def leftovers() -> None:
+            # Managers on no live connection (none expected).
+            managers = list(self._sessions.values())
+            self._sessions.clear()
+            self._session_owners.clear()
+            self._written.clear()
+            self._sessions_opened.clear()
+            if self._use_async:
+                await self._close_managers(managers)
+            else:
+                self._close_managers_sync(managers)
 
-    @property
-    def session_id(self) -> str | None:
-        """The most recently accessed session ID (for backward compat)."""
-        return self._last_session_id
-
-    @property
-    def _last_session_id(self) -> str | None:
-        """Last session_id that was accessed."""
-        if self._sessions:
-            # Return last inserted key
-            return list(self._sessions.keys())[-1]
-        return None
+        # Runs once; an overlapping close() waits for it.
+        await self._conns.aclose(prepare=prepare, finish=leftovers)
 
     # ─── Internal ─────────────────────────────────────────────────
 
@@ -1829,6 +2002,18 @@ class ClaudeAdapter:
 
         # Add agent response from reliable source (Stop hook input_data)
         if last_assistant_message:
+            # A turn that stopped on a tool call (interrupt, max_turns, denied
+            # permission) reports that call's text as its last message: keep
+            # it once, as the reply, not also as the reasoning before it.
+            last_step = next(
+                (i for i in range(len(records) - 1, -1, -1)
+                 if records[i].event_type == "agent_reasoning"),
+                None,
+            )
+            if last_step is not None and (records[last_step].variable or {}).get(
+                "OutputValueText", ""
+            ).strip() == last_assistant_message.strip():
+                del records[last_step]
             records.append(Record(
                 event_id=f"msg-{uuid4().hex[:8]}",
                 session_id=session_id,
@@ -1850,6 +2035,45 @@ class ClaudeAdapter:
 # The supported context modes — the facade over the injection cadence,
 # named/valued identically across the Claude and ADK adapters.
 _CONTEXT_MODES = ("auto", "manual")
+
+
+def _update_catalog(catalog: _PackCatalog, fetched: dict) -> None:
+    """Replace ``catalog`` with a fetched pack list (``{"contextPacks": [...]}``).
+
+    Raises on a malformed or ``None`` response, leaving ``catalog`` as it
+    was (the previous catalog stays).
+    """
+    pack_map: dict[str, dict[str, Any]] = {}
+    pack_versions: dict[str, int] = {}
+    for pack in fetched["contextPacks"]:
+        pack_id = pack["contextPackId"]
+        entry: dict[str, Any] = {
+            "description": pack["description"],
+            "dataNeeds": [
+                {
+                    "name": need["name"],
+                    "dataNeedDescription": need.get("description") or "",
+                    "parameters": need.get("parameters") or [],
+                }
+                for need in pack.get("dataNeeds") or []
+            ],
+        }
+        # Surface `version` to the LLM when the server reports one so it can
+        # echo it back on the call as ``context_pack_version`` and recover from
+        # ``version_expired``. Only int values are surfaced; ``null`` means the
+        # server has no revision for this pack and bool is an int subclass so
+        # both are guarded out. Leaking null/bool into the catalog block would
+        # satisfy the "entry includes a `version`" condition in
+        # CONTEXT_PACK_VERSION_GUIDANCE and make the LLM echo a value the SDK
+        # would then reject.
+        version = pack.get("version")
+        if isinstance(version, int) and not isinstance(version, bool):
+            entry["version"] = version
+            pack_versions[pack_id] = version
+        pack_map[pack_id] = entry
+    catalog.pack_ids = set(pack_map)
+    catalog.pack_list = f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(pack_map)}"
+    catalog.pack_versions = pack_versions
 
 
 def _normalize_context_mode(mode: str) -> str:

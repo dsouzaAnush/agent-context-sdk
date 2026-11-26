@@ -40,6 +40,7 @@ from tests.fixtures.crm_payloads import (
     URGENT_FACT_TYPES,
 )
 
+from ._auth import as_owner
 from .conftest import BASE_URL, CONTEXT_URL
 API_KEY = "test-token"
 AGENT_ID = "support-bot"
@@ -236,9 +237,6 @@ async def test_crm_day_zero_with_self_driving_adapter(respx_mock) -> None:
     adapter = LangGraphAdapter(
         graph=graph,
         agent_id=AGENT_ID,
-        owner_id=OWNER_ID,
-        api_key=API_KEY,
-        base_url=BASE_URL,
         dataspace="default",
     )
     # Day-zero: no prior user input, but the smart adapter still fetches
@@ -248,7 +246,7 @@ async def test_crm_day_zero_with_self_driving_adapter(respx_mock) -> None:
     # drive on user input"; the greet-by-name property still surfaces
     # because the SystemMessage carries Sarah's name).
     async with adapter:
-        async for _ in adapter.stream("hi", CONV_ID):
+        async for _ in adapter.stream("hi", CONV_ID, auth=as_owner(OWNER_ID)):
             pass
 
     assert captured, "graph node never executed"

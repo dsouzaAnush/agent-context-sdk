@@ -21,8 +21,12 @@ Accepts two wire formats — the transformer sniffs each entry and dispatches:
        {"type": "reasoning",            "content": "..."}
 
 A single entry can produce multiple ``Record``s — e.g. an assistant turn with
-both a text answer and a ``tool_calls`` array yields one ``agent_response`` and
-one ``tool_call`` per call. Event IDs favour the native OpenAI id (``call_id``,
+both text and a ``tool_calls`` array yields one ``agent_reasoning`` and one
+``tool_call`` per call. Assistant text sent with a tool call ("Let me look
+that up…") is an ``agent_reasoning`` Trace — in Chat Completions the same
+message carries ``tool_calls``; in the Responses API the ``message`` item is
+followed by ``function_call`` items. Only the final reply is an
+``agent_response``. Event IDs favour the native OpenAI id (``call_id``,
 ``id``) and fall back to a composed key shaped
 ``msg-<session>-<interaction|snap>-<idx>-<suffix>``. The idx resets at every
 ``transform()`` call, so a snapshot re-push of the same transcript produces
@@ -47,6 +51,28 @@ logger = logging.getLogger(__name__)
 # the run hooks' seen-id set would drop all but the first). Ignore it like a
 # missing id.
 _SDK_PLACEHOLDER_ID = "__fake_id__"
+
+
+def _is_tool_call_item(entry: dict) -> bool:
+    """A Responses item that calls a tool: ``function_call`` or a hosted
+    ``*_call`` (web_search_call, file_search_call, computer_call,
+    code_interpreter_call, local_shell_call, mcp_call, custom_tool_call,
+    image_generation_call, …), or an ``mcp_approval_request`` for one."""
+    kind = entry.get("type") or ""
+    return kind.endswith("_call") or kind == "mcp_approval_request"
+
+
+def _precedes_tool_call(entries: list[dict], i: int) -> bool:
+    """True when ``entries[i]`` is an assistant message and the next
+    non-reasoning entry is a Responses tool call: the model's output sent this
+    message with a tool call."""
+    if entries[i].get("role") != "assistant":
+        return False
+    for entry in entries[i + 1:]:
+        if entry.get("type") == "reasoning":
+            continue
+        return _is_tool_call_item(entry)
+    return False
 
 
 def _real_id(value: Any) -> str:
@@ -111,10 +137,11 @@ class RecordTransformer:
         participant = owner_id or self.participant_id
         self._fallback_idx = fallback_offset
         records: list[Record] = []
-        for entry in entries:
+        for i, entry in enumerate(entries):
             records.extend(
                 self._transform_entry(
                     entry, session_id, participant, interaction_id,
+                    tool_step=_precedes_tool_call(entries, i),
                 )
             )
         return records
@@ -132,6 +159,8 @@ class RecordTransformer:
         session_id: str,
         participant_id: str,
         interaction_id: str | None,
+        *,
+        tool_step: bool = False,
     ) -> list[Record]:
         """Pick the right handler by format sniffing.
 
@@ -150,7 +179,7 @@ class RecordTransformer:
             return self._handle_reasoning(entry, session_id, interaction_id)
         # ``type == "message"`` falls through to the role branch — same payload.
         return self._handle_role_message(
-            entry, session_id, participant_id, interaction_id,
+            entry, session_id, participant_id, interaction_id, tool_step=tool_step,
         )
 
     # ─── Chat Completions / Responses `message` entries ───────────
@@ -161,15 +190,23 @@ class RecordTransformer:
         session_id: str,
         participant_id: str,
         interaction_id: str | None,
+        *,
+        tool_step: bool = False,
     ) -> list[Record]:
-        """Dispatch a role-keyed message (Chat Completions or Responses ``message``)."""
+        """Dispatch a role-keyed message (Chat Completions or Responses ``message``).
+
+        ``tool_step``: a Responses tool-call item follows this message
+        in the same model output, so its text is reasoning.
+        """
         role = entry.get("role", "")
         if role == "user":
             return self._handle_user(
                 entry, session_id, participant_id, interaction_id,
             )
         if role == "assistant":
-            return self._handle_assistant(entry, session_id, interaction_id)
+            return self._handle_assistant(
+                entry, session_id, interaction_id, tool_step=tool_step,
+            )
         if role == "tool":
             return self._handle_tool_reply(entry, session_id, interaction_id)
         # ``system`` / ``developer`` roles are prompt scaffolding, not transcript
@@ -204,26 +241,29 @@ class RecordTransformer:
         entry: dict,
         session_id: str,
         interaction_id: str | None,
+        *,
+        tool_step: bool = False,
     ) -> list[Record]:
         """Assistant turn: zero or one text record, plus one tool_call per call.
 
-        An assistant message with both text and tool_calls emits both — the
-        text is the reasoning-visible pre-tool reply, the tool_calls are the
-        traces. Order is text → tool_calls (matches ``agent_response`` before
-        ``tool_call`` chronologically within one turn).
+        Text sent with a tool call (``tool_calls`` on this message, or
+        ``tool_step``) is an ``agent_reasoning`` Trace; otherwise it is the
+        reply, an ``agent_response`` Message. Order is text → tool_calls.
         """
         records: list[Record] = []
         content = entry.get("content")
         text = self._extract_text(content)
         if text:
+            reasoning = bool(tool_step or entry.get("tool_calls"))
             records.append(self._make_record(
                 event_id=self._event_id(entry, session_id, suffix="a", interaction_id=interaction_id),
                 session_id=session_id,
-                event_type="agent_response",
+                event_type="agent_reasoning" if reasoning else "agent_response",
                 participant_id=self.agent_id,
-                content=text,
+                content=None if reasoning else text,
                 timestamp=entry.get("timestamp"),
-                category="Message",
+                category="Trace" if reasoning else "Message",
+                variable={"OutputValueText": text} if reasoning else None,
                 interaction_id=interaction_id,
             ))
 

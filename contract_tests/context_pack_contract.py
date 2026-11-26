@@ -44,6 +44,8 @@ class PackHarness(Protocol):
     ``get_context_pack`` returns :data:`PACK` until ``set_pack_response``
     changes it. ``conversation_id`` / ``owner_id`` / ``agent_id`` are the
     values the adapter must resolve on its own, never from the model.
+    Catalog state is per agent (shared by every user), and the contract
+    reads it through ``pack_versions()`` / ``catalog_block()``.
     """
 
     adapter: Any
@@ -58,6 +60,14 @@ class PackHarness(Protocol):
     ) -> None: ...
 
     def make_tool(self, pack_ids: list[str]) -> Any: ...
+
+    def pack_versions(self) -> dict[str, int]:
+        """``owner_id``'s live (mutable) pack-version pins."""
+        ...
+
+    def catalog_block(self) -> str:
+        """``owner_id``'s catalog block, as injected into the prompt."""
+        ...
 
     async def invoke(self, tool: Any, **args: Any) -> dict[str, Any]:
         """Call the tool the way its framework would; return the result dict."""
@@ -144,7 +154,7 @@ class ContextPackToolContract:
         retry goes unpinned instead of re-sending the stale version."""
         h = pack_harness
         h.set_pack_response({"userContext": [{"sourceType": "contextPack", "entry": entry}]})
-        h.adapter._pack_versions["PlanRules"] = 3
+        h.pack_versions()["PlanRules"] = 3
         tool = h.make_tool(["PlanRules"])
 
         result = await h.invoke(tool, context_pack_id="PlanRules", context_pack_version=3)
@@ -155,9 +165,9 @@ class ContextPackToolContract:
         assert result["latest_version"] == latest_version
         assert result["latest"] == entry
         if latest_version is None:
-            assert "PlanRules" not in h.adapter._pack_versions
+            assert "PlanRules" not in h.pack_versions()
         else:
-            assert h.adapter._pack_versions["PlanRules"] == latest_version
+            assert h.pack_versions()["PlanRules"] == latest_version
 
     async def test_fetched_catalog_is_the_tool_allowlist(self, pack_harness: PackHarness) -> None:
         h = pack_harness
@@ -185,4 +195,4 @@ class ContextPackToolContract:
             "version": 7, "dataNeeds": [],
         }])
 
-        assert '"version": 7' in h.adapter._allowed_context_pack_list
+        assert '"version": 7' in h.catalog_block()

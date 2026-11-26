@@ -2,19 +2,21 @@
 # All rights reserved.
 # For full license text, see the LICENSE.txt file
 
-"""Unified LangGraph adapter — snapshot mode + streaming mode + observation hooks.
+"""LangGraph adapter — streaming, snapshot reads, and observation hooks.
 
-A single ``LangGraphAdapter`` class with two construction paths:
+One ``LangGraphAdapter`` wraps a compiled graph (``graph=``) and serves every
+user. ``stream()`` / ``run()`` drive ``astream_events(version="v3")`` and
+ingest one batch of ``Record``s per turn; ``snapshot()`` reads
+``graph.get_state(cfg).values["messages"]`` without any Beacon traffic, and
+``ingest()`` sends records you built yourself.
 
-- ``graph=`` — live ``StateGraph``. Supports both ``snapshot()`` (reads
-  ``graph.get_state(cfg).values["messages"]``) and ``stream()`` (drives
-  ``astream_events(version="v3")`` and yields one ``Record`` per agent turn).
-- ``pickle_path=`` — a serialized ``StateSnapshot`` written to disk. Supports
-  ``snapshot()`` only; ``stream()`` raises ``ValueError``.
-
-Adapter is the public façade. Application code calls ``snapshot``, ``ingest``,
-``stream``, ``close``; the adapter delegates Beacon traffic to the injected
-``SessionManager`` / ``AsyncSessionManager``. Adapter never POSTs directly.
+The adapter holds no credentials. Every Beacon call passes one end user's
+auth as ``auth=``: a signed-in user's ``UserContextAuth`` (owner = the user),
+or a ``ContextAuth(..., aid=, xid=)`` / ``ApiKeyAuth(api_key, aid=, xid=)``
+(owner = ``xid``). Each auth object gets its own connection, opened on first
+use and kept until the app calls :meth:`LangGraphAdapter.release` with it.
+The adapter builds one ``AsyncSessionManager`` per (session, owner,
+connection) and never POSTs directly.
 
 Optional hooks fire at session/turn/tool boundaries. They are observation-only
 — exceptions raised inside a hook are logged and swallowed; the stream loop
@@ -29,28 +31,28 @@ import inspect
 import json
 import logging
 import os
-import pickle
 import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from agentic_context import (
     CONTEXT_PACK_INSTRUCTION,
     CONTEXT_PACK_TIMEOUT_S,
     CONTEXT_PACK_LIST_MARKER,
-    ApiKeyAuth,
-    AsyncIngestionClient,
-    AsyncRetrievalClient,
     AsyncSessionManager,
-    ContextAuth,
     Capabilities,
     IngestionCallbacks,
     Record,
-    SessionManager,
+)
+from agentic_context._connections import (
+    AdapterConnections,
+    Connection,
+    PerCallAuth,
+    check_session_owner,
 )
 from agentic_context.retrieval import (
     CONTEXT_PACK_VERSION_GUIDANCE,
@@ -137,9 +139,13 @@ def _resolve_context_mode(mode: str) -> tuple[str, str | None]:
 class LangGraphAdapter:
     """LangGraph adapter spanning snapshot reads and per-turn streaming.
 
-    Construct with **exactly one** of ``graph`` or ``pickle_path``, plus a
-    required ``session_manager`` (sync or async). The adapter binds its
-    ``ingest`` / ``close`` methods to the manager's flavor at construction.
+    Construct once with ``graph=`` (no credentials) and use it as
+    ``async with adapter:``. Every Beacon call takes one end user's auth as
+    ``auth=`` — a ``UserContextAuth`` (owner = the signed-in user; an
+    ``owner_id=`` must match), or a ``ContextAuth`` / ``ApiKeyAuth`` built
+    with ``aid=`` and ``xid=`` (owner = ``xid``; an ``owner_id=`` is ignored)
+    — and runs on that auth's own connection. The app owns the auth's
+    lifecycle: call :meth:`release` when that user is done.
 
     All hooks are optional and read-only. ``persistent=False`` because store
     writes do not surface through ``astream_events`` — only working-tier
@@ -148,15 +154,16 @@ class LangGraphAdapter:
 
     capabilities: Capabilities = Capabilities(working=True, persistent=False)
 
-    # Process-shared policy state, keyed by (owner_id, agent_id, session_id).
-    # Customers wire one short-lived adapter per HTTP request; without this
-    # cache, ``_context_state`` would be empty every turn and ``last_fetched_at``
-    # would always be ``None`` — i.e. ``SessionFirstPolicy`` would degrade to
-    # one GET per request. Sharing across instances lets the policy honour its
+    # Process-shared policy state, keyed by (owner_id, agent_id, session_id,
+    # tenant) — tenant is the connection's Beacon base_url, so two orgs that
+    # reuse an owner id and a session id never share memory.
+    # Without this cache an adapter built per HTTP request would start every
+    # turn with no ``last_fetched_at`` — i.e. ``SessionFirstPolicy`` would
+    # degrade to one GET per request. Sharing across instances lets the policy honour its
     # contract regardless of adapter lifetime.
     #
     # Bounded by ``_MAX_SHARED_POLICY_STATE`` entries with strict LRU eviction
-    # (an ``OrderedDict`` keyed by ``(owner_id, agent_id, session_id)``): every
+    # (an ``OrderedDict`` keyed by ``(owner_id, agent_id, session_id, tenant)``): every
     # read of an existing key bumps the entry to the most-recent end; inserts
     # evict the least-recently-used entry once the cap is exceeded. Without
     # this cap, long-running ASGI workers would accumulate one entry per
@@ -172,57 +179,34 @@ class LangGraphAdapter:
     # wrote and skips the stale payload to preserve the "at most one GET per
     # session start" guarantee.
     _MAX_SHARED_POLICY_STATE: int = 1024
-    _SHARED_POLICY_STATE: "OrderedDict[tuple[str, str, str], dict[str, Any]]" = OrderedDict()
+    _SHARED_POLICY_STATE: "OrderedDict[tuple[str, str, str, str], dict[str, Any]]" = OrderedDict()
     _SHARED_POLICY_LOCK: threading.Lock = threading.Lock()
 
     def __init__(
         self,
         agent_id: str | None = None,
         *,
-        session_manager: SessionManager | AsyncSessionManager | None = None,
-        # Only meaningful in manager-injection mode: lets the customer plug
-        # their own already-entered AsyncRetrievalClient in so the injected
-        # context-pack instruction can come from the server (otherwise the
-        # adapter owns no retrieval client in that mode and always uses the
-        # bundled fallback). Ignored in self-driving
-        # mode, where the adapter builds and owns its own retrieval client.
-        retrieval_client: AsyncRetrievalClient | None = None,
         # A compiled graph, or a builder ``(sdk_tools) -> compiled graph`` the
         # adapter calls with :meth:`default_tools` at the end of __init__.
         graph: Any | Callable[[list[BaseTool]], Any] | None = None,
-        pickle_path: str | Path | None = None,
-        allow_pickle: bool = False,
-        # participant_id for user_message records. None (default) uses the
-        # turn's resolved owner_id — Beacon only marks an entry role="owner"
-        # when participantId == ownerId.
-        user_participant_id: str | None = None,
         reasoning_classifier: Callable[[Any], Literal["reasoning", "reply"]] | None = None,
-        owner_id: str | None = None,
-        api_key: str | None = None,
-        base_url: str | None = None,
+        # No credentials here: every Beacon call passes its auth as ``auth=``.
+        # ``dataspace`` (else CDP_DATASPACE, else "default") goes to every
+        # client; ``owner_type`` overrides each auth's advertised value.
         dataspace: str | None = None,
         owner_type: str | None = None,
-        secret_server_url: str | None = None,
-        auth: ContextAuth | ApiKeyAuth | None = None,
-        private_key: str = "",
-        consumer_key: str = "",
-        subject: str = "",
-        login_url: str = "",
         # The single knob that picks a whole memory behavior. Defaults to
-        # "auto", so a bare ``LangGraphAdapter(graph=…)`` is a self-driving
-        # auto adapter with no further configuration.
+        # "auto", so a bare ``LangGraphAdapter(graph=…)`` is an auto adapter
+        # with no further configuration.
         #   "auto"     — seed fast context once; the recall tool reads that
         #                cache on demand (built-in prompt).
         #   "per-turn" — seed fast context EVERY turn; recall tool reads the
         #                cache on demand (built-in prompt).
         #   "manual"   — never auto-seed; tool present, NO prompt injected (the
         #                customer owns their own prompting in their graph nodes).
-        # Only meaningful in self-driving mode: an injected ``session_manager=``
-        # owns retrieval, so the adapter seeds nothing and installs no tool
-        # regardless of this value (see the resolution below). For fetch
-        # cadences the three modes don't cover (time-decay, topic-shift, a custom
-        # ContextPolicy), drive retrieval yourself with ``make_context_node`` and
-        # the exported policy classes.
+        # For fetch cadences the three modes don't cover (time-decay,
+        # topic-shift, a custom ContextPolicy), drive retrieval yourself with
+        # ``make_context_node`` and the exported policy classes.
         context_mode: Literal["auto", "per-turn", "manual"] = "auto",
         context_header: str = "Previous context about this customer",
         context_message_id: str | None = "agentic-memory-context",
@@ -236,93 +220,40 @@ class LangGraphAdapter:
         on_error: Callable[[ErrorEvent], None] | None = None,
         ingestion_callbacks: IngestionCallbacks | None = None,
         # Full-override for Beacon's AiAgentParticipant block.
-        # None = AiAgentType="LangGraph" + agent_id. Self-driving mode only —
-        # an injected session_manager carries its own.
+        # None = AiAgentType="LangGraph" + agent_id.
         agent_participant_variable: dict[str, Any] | None = None,
     ) -> None:
-        if graph is None and pickle_path is None:
-            raise ValueError(
-                "LangGraphAdapter requires exactly one of graph= or pickle_path="
-            )
-        if graph is not None and pickle_path is not None:
-            raise ValueError(
-                "LangGraphAdapter requires exactly one of graph= or pickle_path=, not both"
-            )
-
-        connection_params_set = any(
-            v is not None for v in (owner_id, api_key, base_url, dataspace)
-        )
-        if session_manager is not None and connection_params_set:
-            raise ValueError(
-                "Pass session_manager= OR connection params "
-                "(owner_id/api_key/base_url/dataspace), not both"
-            )
-        if session_manager is not None and agent_participant_variable is not None:
-            raise ValueError(
-                "agent_participant_variable= has no effect with an injected "
-                "session_manager=; pass it to your SessionManager instead"
-            )
+        if graph is None:
+            raise ValueError("LangGraphAdapter requires graph=")
         # Full-override for Beacon's AiAgentParticipant block; None = this
         # runtime's label (see _resolve_agent_participant_variable).
         self._agent_participant_variable = (
             dict(agent_participant_variable) if agent_participant_variable is not None else None
         )
         # Resolve context_mode into the two private attrs the fetch/tool/prompt
-        # paths read (context_policy slug, recall tool instruction).
-        # In self-driving mode the mode fully decides behavior. In manager-
-        # injection mode the customer owns retrieval: the adapter seeds nothing
-        # and installs no tool, so the injected manager's own wiring drives
-        # context. .context_mode still reports the resolved mode for
-        # introspection either way.
+        # paths read (context_policy slug, recall tool instruction). Raises on
+        # an invalid slug ("must be one of 'auto', ...").
         self._context_mode: Literal["auto", "per-turn", "manual"] = context_mode
-        if session_manager is None:
-            # Raises on an invalid slug ("must be one of 'auto', ...").
-            context_policy, recall_tool_instruction = _resolve_context_mode(
-                context_mode
-            )
-            self._install_recall_tool = True
-        else:
-            # Validate the slug even though the mode is inert here, so a typo is
-            # caught at construction rather than silently ignored.
-            _resolve_context_mode(context_mode)
-            context_policy, recall_tool_instruction = None, None
-            self._install_recall_tool = False
+        context_policy, recall_tool_instruction = _resolve_context_mode(context_mode)
         self._recall_tool_instruction = recall_tool_instruction
 
-        if retrieval_client is not None and session_manager is None:
-            raise ValueError(
-                "retrieval_client= is only meaningful in manager-injection "
-                "mode (alongside session_manager=); in self-driving mode "
-                "the adapter builds and owns its own retrieval client."
-            )
-        self._self_driving = session_manager is None
-        self._owned_ingest_client: AsyncIngestionClient | None = None
-        self._owned_retrieval_client: AsyncRetrievalClient | None = None
-        # Caller-supplied retrieval client for manager-injection mode: used
-        # ONLY by the context-pack instruction fetch, not
-        # by the ingestion path (which owns session_manager=). Kept
-        # separate from _owned_retrieval_client so its lifecycle (open +
-        # close) stays with the caller.
-        self._injected_retrieval_client: AsyncRetrievalClient | None = (
-            retrieval_client
-        )
         # Server-side context_pack_instruction prompt, fetched on
         # a session's first turn and pinned for that session.
         self._context_pack_prompt = SessionPrompt(CONTEXT_PACK_INSTRUCTION)
-        # In self-driving mode the adapter spins up one AsyncSessionManager
-        # per (session_id, owner) seen — managers are bound to one session +
-        # owner each, but the customer expects to drive any number of sessions
-        # (and, with per-call owner_id, any number of owners) through a single
-        # adapter instance. Keying by (session_id, owner) keeps two tenants who
-        # happen to reuse a session string from sharing a manager.
-        self._owned_managers: dict[tuple[str, str], AsyncSessionManager] = {}
-        # Resolved owner for each session_id seen by stream()/run(). Lets the
-        # owner-less read paths (the recall tool) — which only receive a
-        # session_id from the RunnableConfig — recover the tenant that turn
-        # belongs to.
-        self._session_owner: dict[str, str] = {}
-        # stream() turns that haven't been ingested yet. close() and
-        # end_session() flush them first, so a turn the caller abandoned
+        # The adapter spins up one AsyncSessionManager per (session_id, owner,
+        # connection) seen — managers are bound to one session + owner + client
+        # each, but the customer expects to drive any number of sessions, owners
+        # and signed-in users through a single adapter instance. Keying by owner
+        # keeps two tenants who happen to reuse a session string from sharing a
+        # manager; keying by connection keeps a user's records on their own token.
+        self._owned_managers: dict[tuple[str, str, str], AsyncSessionManager] = {}
+        # The owner each session_id belongs to (one session, one owner): set by
+        # the first stream()/ingest() for it, checked on every later one, and
+        # dropped by end_session() (not by release()). Never used to pick a connection or an owner for a
+        # Beacon call.
+        self._session_owner: dict[str, _SessionOwner] = {}
+        # stream() turns that haven't been ingested yet. close(), end_session()
+        # and release() flush them first, so a turn the caller abandoned
         # (break without aclose) still lands before its manager closes.
         self._active_turns: set[_TurnBatch] = set()
         self._allowed_pack_ids: set[str] = set()
@@ -334,148 +265,26 @@ class LangGraphAdapter:
         # SDK boundary). Patched on status=version_expired so subsequent calls
         # pin to the new revision without a catalog refresh.
         self._pack_versions: dict[str, int] = {}
-
-        if self._self_driving:
-            if pickle_path is not None:
-                raise ValueError(
-                    "Self-driving mode requires graph=; pickle_path= is not "
-                    "supported here. Pass a session_manager= explicitly to use "
-                    "pickle_path."
-                )
-            # Resolve auth source first: a shared ContextAuth wins, else build
-            # one from the four raw credential kwargs, else None (static-token
-            # path). When auth is present, base_url + the bearer token are
-            # fetched in __aenter__; callers don't pass api_key/base_url.
-            if auth is not None:
-                self._auth: ContextAuth | ApiKeyAuth | None = auth
-            else:
-                inline_creds = {
-                    "private_key": private_key,
-                    "consumer_key": consumer_key,
-                    "subject": subject,
-                    "login_url": login_url,
-                }
-                # Treat any truthy value as "set" — empty strings are the
-                # default sentinel here, so partial provisioning surfaces
-                # as a partially-truthy dict. Reject all-or-nothing so
-                # callers can't accidentally fall through to the static-
-                # token path when they meant to wire ContextAuth.
-                provided = {k for k, v in inline_creds.items() if v}
-                if provided and len(provided) < len(inline_creds):
-                    raise ValueError(
-                        "Inline ContextAuth credentials are all-or-nothing: "
-                        "pass all of private_key, consumer_key, subject, "
-                        "login_url, or none of them."
-                    )
-                if provided:
-                    self._auth = ContextAuth(
-                        private_key=private_key,
-                        consumer_key=consumer_key,
-                        subject=subject,
-                        login_url=login_url,
-                    )
-                elif api_key and not base_url and not os.environ.get("CDP_BASE_URL"):
-                    # Demo path: only an api_key, no base_url and no
-                    # raw creds → resolve every credential from the secret
-                    # server. ApiKeyAuth fetches the bundle lazily in
-                    # __aenter__ and behaves like ContextAuth thereafter (token
-                    # exchange, refresh, 401 retry). base_url and agent_id both
-                    # come from that bundle, so callers pass neither here.
-                    self._auth = ApiKeyAuth(
-                        api_key, secret_server_url=secret_server_url
-                    )
-                    # Consume api_key so the static-token branch below doesn't
-                    # also treat it as a raw CDP bearer token.
-                    api_key = None
-                else:
-                    self._auth = None
-
-            # Env-var fallback for the static-token path only (kept for
-            # 12-factor deployments that already wired CDP_TOKEN / CDP_BASE_URL
-            # before ContextAuth landed). Explicit kwargs always win.
-            api_key = api_key or os.environ.get("CDP_TOKEN")
-            base_url = base_url or os.environ.get("CDP_BASE_URL")
-            dataspace = dataspace or os.environ.get("CDP_DATASPACE")
-            # agent_id can be deferred to __aenter__ only on the ApiKeyAuth
-            # (demo) path, where it may arrive from the secret bundle's
-            # ``agentId`` field. Every other path requires it up front.
-            self._agent_id_deferred = (
-                isinstance(self._auth, ApiKeyAuth) and agent_id is None
+        dataspace = dataspace or os.environ.get("CDP_DATASPACE")
+        if not agent_id:
+            raise ValueError(
+                "agent_id is required; pass agent_id= to LangGraphAdapter(...)"
             )
-            # Treat empty strings as missing — `Bearer ` headers and ""
-            # dataspaces are silent footguns at the wire level.
-            #
-            # owner_id is NO LONGER required at construction: a
-            # multi-tenant server can construct one adapter and pass a
-            # per-request owner_id to stream()/run() instead. It must still be
-            # resolvable *somewhere* by the time a turn runs — that check lives
-            # in _resolve_owner(). What stays required here is the connection
-            # itself (agent_id + api_key/base_url unless auth handles them).
-            required: list[tuple[str, Any]] = []
-            if not self._agent_id_deferred:
-                required.insert(0, ("agent_id", agent_id))
-            if self._auth is None:
-                required += [("api_key", api_key), ("base_url", base_url)]
-            missing = [name for name, val in required if not val]
-            if missing:
-                # agent_id has no env-var fallback and is required in every
-                # path; call it out by itself so the error is unambiguous.
-                if "agent_id" in missing:
-                    raise ValueError(
-                        "agent_id is required; pass agent_id= to LangGraphAdapter(...)"
-                    )
-                raise ValueError(
-                    "Self-driving LangGraphAdapter requires: "
-                    f"{', '.join(missing)}. Either supply these connection "
-                    "parameters or pass session_manager= directly."
-                )
-            resolved_dataspace = dataspace if dataspace else "default"
-            self._resolved_dataspace = resolved_dataspace
-            if self._auth is None:
-                assert api_key
-                assert base_url
-                self._owned_ingest_client = AsyncIngestionClient(
-                    base_url=base_url, api_key=api_key, dataspace=resolved_dataspace
-                )
-                self._owned_retrieval_client = AsyncRetrievalClient(
-                    base_url=base_url, api_key=api_key, dataspace=resolved_dataspace
-                )
-            # When self._auth is set, clients are built lazily in __aenter__
-            # once aget_token() has resolved (token, base_url).
-            self._mgr: SessionManager | AsyncSessionManager | None = None
-            self._is_async = True
-            # Normalize to "" so the owner-less read paths (_owner_for_session)
-            # never surface None; _resolve_owner treats "" as "not supplied".
-            self._owner_id = owner_id or ""
-        else:
-            assert session_manager is not None
-            if agent_id is None:
-                raise ValueError(
-                    "agent_id is required; pass agent_id= to LangGraphAdapter(...)"
-                )
-            self._mgr = session_manager
-            self._is_async = isinstance(session_manager, AsyncSessionManager)
-            mgr_owner = getattr(session_manager, "owner_id", None)
-            self._owner_id = mgr_owner if isinstance(mgr_owner, str) else ""
-            # Manager-injection paths don't own clients; auth, if passed, is
-            # already wired into the caller's IngestionClient. Stored only so
-            # the attribute always exists on the instance.
-            self._auth = auth
-            self._agent_id_deferred = False
-
-        # agent_id is required in every path except the ApiKeyAuth demo path,
-        # where it can arrive from the secret bundle in __aenter__. When
-        # deferred it holds "" until then; _agent_participant_id is re-derived
-        # once the real id is known.
-        if not self._agent_id_deferred:
-            assert agent_id is not None  # narrowed: required otherwise
-        self.agent_id: str = agent_id or ""
-        self._graph: Any | None = graph
-        self._pickle_path: Path | None = (
-            Path(pickle_path) if pickle_path is not None else None
+        self._resolved_dataspace = dataspace if dataspace else "default"
+        # One connection per per-call auth (agentic_context._connections
+        # .AdapterConnections), opened on first use and sharing one cookie-free
+        # HTTP client, until release(auth) or close(). An explicit owner_type
+        # applies to every connection; otherwise each auth's advertised value.
+        self._conns = AdapterConnections(
+            "LangGraphAdapter",
+            use_async=True,
+            dataspace=self._resolved_dataspace,
+            owner_type=owner_type,
+            on_close=self._close_connection,
         )
-        self._allow_pickle = allow_pickle
-        self._user_participant_id = user_participant_id
+
+        self.agent_id: str = agent_id
+        self._graph: Any = graph
         self._agent_participant_id = self.agent_id
         self._reasoning_classifier = reasoning_classifier
         self._on_session_start = on_session_start
@@ -484,56 +293,28 @@ class LangGraphAdapter:
         self._on_tool_start = on_tool_start
         self._on_tool_end = on_tool_end
         self._on_error = on_error
-        # Forwarded to each per-session AsyncSessionManager built in
-        # self-driving mode (see _mgr_for). In manager-injection mode the
-        # customer owns the manager and wires callbacks directly; this kwarg
-        # is stored but never consumed in that path.
+        # Forwarded to each per-session AsyncSessionManager (see _mgr_for).
         self._ingestion_callbacks = ingestion_callbacks
-        # owner_type defaults to the auth class's advertised value (individual
-        # for service-account auth, employee for interactive user auth) when the
-        # caller doesn't pass one explicitly.
-        self._owner_type = (
-            owner_type
-            if owner_type is not None
-            else getattr(self._auth, "default_owner_type", "individual")
-        )
 
-        # Smart-fetch state (only consulted in self-driving mode).
+        # Smart-fetch state.
         self._policy: ContextPolicy = resolve_policy(context_policy)
         self._context_header = context_header
         self._context_message_id = context_message_id
         self._context_dedupe = context_dedupe
         self._context_rank_urgent = context_rank_urgent
-        # Per-instance fallback used only when this adapter is NOT self-driving
-        # (the legacy ``session_manager=`` path doesn't have an owner_id we
-        # could safely use as a process-wide key).
-        self._context_state: dict[str, dict[str, Any]] = {}
         self._aenter_called: bool = False
 
-        # Per-session turn counters and the in-flight interaction_id for
-        # the currently-running stream() call on a given session_id. Keeping
-        # these per-session lets one adapter drive multiple sessions
-        # concurrently without misrouting tool records to the wrong turn.
-        self._turn_idx: dict[str, int] = {}
-        self._current_interaction_id: dict[str, str] = {}
+        # Sessions whose first turn has started (the catalog is fetched on a
+        # session's first turn). Cleared by end_session().
+        self._opened_sessions: set[str] = set()
         self._last_session_id: str | None = None
-
-        # Bind ingest/close to the manager's flavor at __init__. The two
-        # flavors have different signatures (sync vs awaitable), so this is
-        # intentionally untyped on the public attribute.
-        if self._is_async:
-            self.ingest = self._async_ingest
-            self.close = self._async_close
-        else:
-            self.ingest = self._sync_ingest  # type: ignore[assignment]
-            self.close = self._sync_close  # type: ignore[assignment]
 
         # graph= may be a builder: a callable taking the SDK tools and returning
         # a compiled graph. This lets the customer bind default_tools() into
         # their model before compiling, which a pre-built graph can't do. Runs
         # last so the tools' closures see a fully initialized adapter. A
-        # compiled graph (or a snapshot-only wrapper) has astream_events or
-        # get_state; a plain function has neither.
+        # compiled graph has astream_events or get_state; a plain function has
+        # neither.
         if (
             callable(graph)
             and not hasattr(graph, "astream_events")
@@ -554,11 +335,6 @@ class LangGraphAdapter:
             self._graph = built
 
     @property
-    def is_self_driving(self) -> bool:
-        """``True`` when the adapter owns its clients (path 3 / all-in-one)."""
-        return self._self_driving
-
-    @property
     def context_policy(self) -> ContextPolicy:
         """The resolved :class:`ContextPolicy` driving auto-fetch decisions."""
         return self._policy
@@ -566,69 +342,103 @@ class LangGraphAdapter:
     @property
     def context_mode(self) -> Literal["auto", "per-turn", "manual"]:
         """The resolved ``context_mode`` — ``"auto"`` (the default), ``"per-turn"``,
-        or ``"manual"``.
-
-        In manager-injection mode this still reports the constructed value, but
-        the mode is inert: the injected ``session_manager`` owns retrieval, so
-        the adapter seeds no context and installs no tool. The effective
-        fetch state is always introspectable via :attr:`context_policy`.
+        or ``"manual"``. The effective fetch state is introspectable via
+        :attr:`context_policy`.
         """
         return self._context_mode
 
     # ─── owner resolution (dynamic per-session owner_id) ──────
 
-    def _resolve_owner(self, owner_id: str | None) -> str:
-        """Resolve the effective owner for a turn: per-call → constructor → raise.
+    def _bind_session(self, session_id: str, owner: str, conn: Connection) -> None:
+        """Bind ``session_id`` to ``owner`` (one session, one owner).
 
-        Per-call owner_id lets a multi-tenant server construct one adapter and
-        pass a per-request ``owner_id`` to :meth:`stream` / :meth:`run`.
-        Precedence:
-
-        1. the ``owner_id`` passed to this turn (wins — it's the most specific),
-        2. else the constructor ``owner_id`` (the single-tenant default),
-        3. else ``ValueError`` — neither was supplied, so we have no tenant to
-           scope Beacon traffic to and must not silently post to a blank owner.
-
-        Empty strings count as "not supplied" at both levels (a ``""`` owner is
-        a wire-level footgun, same rationale as the connection-param checks).
+        A session already bound to another owner (or the same owner id on
+        another tenant) raises ``ValueError``; the same owner on a new auth
+        (re-sign-in) rebinds to that auth's connection.
         """
-        resolved = owner_id or self._owner_id
-        if not resolved:
-            raise ValueError(
-                "owner_id is required but was not provided: pass owner_id= to "
-                "stream()/run() for this turn, or set it once on "
-                "LangGraphAdapter(owner_id=...)."
+        tenant = _tenant_of(conn)
+        bound = self._session_owner.get(session_id)
+        check_session_owner(
+            session_id,
+            None if bound is None else _scoped(bound.tenant, bound.owner),
+            _scoped(tenant, owner),
+            "LangGraphAdapter",
+        )
+        self._session_owner[session_id] = _SessionOwner(owner, tenant, conn.key)
+
+    # ─── connections (one per per-call auth) ─────────────────────────
+
+    def _check_entered(self) -> None:
+        self._conns.check_open()
+        if not self._aenter_called:
+            raise RuntimeError(
+                "LangGraphAdapter must be used as `async with adapter:` so its "
+                "connections are opened before use."
             )
-        return resolved
 
-    def _owner_for_session(self, session_id: str | None) -> str:
-        """Best-effort owner for an owner-less read path (recall tool).
+    async def _resolve_call(
+        self, session_id: str, owner_id: str | None, auth: Any
+    ) -> tuple[str, Connection]:
+        """``(owner, connection)`` for ``stream()`` / ``ingest()`` (see
+        ``AdapterConnections.resolve``). No ``auth=``: ``ValueError``."""
+        self._check_entered()
+        _, owner, conn = await self._conns.resolve(session_id, owner_id, auth)
+        self._bind_session(session_id, owner, conn)
+        return owner, conn
 
-        The recall tool receives only a ``session_id`` (from the run's
-        ``RunnableConfig``), never an owner. Recover the tenant from the map
-        ``stream()`` populated for that session; fall back to the constructor
-        default when the session hasn't been seen (e.g. a direct recall call
-        outside a stream). Returns ``""`` when nothing resolves — callers
-        treat that as "no owner", degrading to an empty read rather than
-        raising, matching the best-effort contract of those paths.
+    def _connection_for(
+        self, session_id: str | None, configurable: dict[str, Any]
+    ) -> Connection | None:
+        """The connection a tool call runs on, from its run config.
+
+        ``stream()`` stamps the turn's connection key into ``configurable``.
+        ``None`` without one (a tool invoked outside :meth:`stream` has no
+        auth) and once the connection was released or closed: a released
+        auth's tools never reopen a connection.
         """
-        if session_id and session_id in self._session_owner:
-            return self._session_owner[session_id]
-        return self._owner_id
+        return self._conns.lookup(configurable.get(_CONN_KEY))
 
-    def _user_participant_for(self, session_id: str, owner: str | None = None) -> str:
-        """participant_id for a user_message: explicit kwarg → turn owner → session owner → "user".
+    async def _close_connection(self, conn: Connection) -> None:
+        """on_close: flush the connection's unfinished turns, then close its managers.
 
-        ``stream()`` passes its turn's resolved ``owner`` so a concurrent turn
-        for the same session under another owner (which overwrites the shared
-        ``_session_owner`` map while this turn awaits its context fetch) can't
-        leak its id into this turn's record. The "user" literal is the last
-        resort only when no owner resolves (manager-injection with a manager
-        that doesn't expose ``owner_id``).
+        The connection is marked closed once its turns are flushed, so no turn
+        builds a new manager on it while its managers close.
         """
-        if self._user_participant_id:
-            return self._user_participant_id
-        return owner or self._owner_for_session(session_id) or "user"
+        for turn in list(self._active_turns):
+            if turn.conn is conn:
+                await self._flush_turn_reporting(turn)
+        conn.closed = True
+        keys = [k for k in self._owned_managers if k[2] == conn.key]
+        await self._close_managers([self._owned_managers.pop(k) for k in keys])
+        # Owner bindings outlive the connection: one session serves one owner
+        # until end_session(), not until that owner signs out.
+
+    def _forget_session(self, session_id: str) -> None:
+        """Drop ``session_id``'s owner binding, opened mark and pinned prompt."""
+        self._session_owner.pop(session_id, None)
+        self._opened_sessions.discard(session_id)
+        self._context_pack_prompt.forget(session_id)
+
+    async def _close_managers(self, managers: list[AsyncSessionManager]) -> None:
+        for mgr in managers:
+            try:
+                await mgr.close()
+            except Exception:
+                logger.exception("owned manager close failed; continuing")
+
+    async def release(self, auth: PerCallAuth) -> None:
+        """Close one auth's connection (e.g. when that user signs out or is done).
+
+        Flushes the auth's unfinished turns and closes its session managers,
+        across every session it served. The sessions keep their owner (only
+        :meth:`end_session` forgets it), so a new auth for the same owner
+        resumes them and another owner can't claim them. Release is final for this auth
+        object: a later call (or a tool of a turn still running) with it is
+        refused, and the app builds a new auth to serve that user again.
+        The app decides when; the adapter never releases an auth itself
+        (:meth:`end_session` doesn't). Repeat calls are no-ops.
+        """
+        await self._conns.release(auth)
 
     # ─── on-demand get_context tool ──────────────────────────────────
 
@@ -675,8 +485,8 @@ class LangGraphAdapter:
 
         Best-effort by contract: returns ``{"userContext": []}`` without raising
         whenever there is no cached payload (no seed in ``auto`` /
-        ``per-turn``, the manual-mode fallback declined, manager-injection
-        mode) or the ``session_id`` can't be resolved.
+        ``per-turn``, the manual-mode fallback declined) or the ``session_id``
+        or its connection can't be resolved.
         """
         adapter = self
 
@@ -705,18 +515,21 @@ class LangGraphAdapter:
             # Resolve (session_id, owner) from THIS invocation's config: the
             # run's thread_id == session_id, and stream() stamped the owner
             # alongside it. Reading the owner from the per-invocation config
-            # — not the process-shared _session_owner map — is what makes
-            # concurrent same-session/different-owner turns read the right
-            # tenant's cache entry.
+            # is what makes each turn read its own tenant's cache entry.
             configurable = (config or {}).get("configurable") or {}
-            sid = configurable.get("thread_id") or adapter._last_session_id
+            # No thread_id, no session: never fall back to the adapter's last
+            # session, which may be another owner's.
+            sid = configurable.get("thread_id")
             owner = configurable.get("agentic_owner_id")
-            if owner is None:
-                owner = adapter._owner_for_session(sid)
+            conn = adapter._connection_for(sid, configurable)
+            # No open connection (a tool invoked outside stream(), which has
+            # no auth, or a turn whose auth was released / closed) and no
+            # owner: serve nothing, cached or not.
+            blocked = conn is None or not owner
 
             payload: dict[str, Any] | None = None
-            if sid:
-                state = adapter._policy_state_get(sid, owner)
+            if sid and not blocked:
+                state = adapter._policy_state_get(sid, owner, tenant=_tenant_of(conn))
                 if state is not None:
                     cached = state.get("last_payload")
                     if isinstance(cached, dict):
@@ -729,9 +542,14 @@ class LangGraphAdapter:
             # otherwise return an empty list forever. Fall through to a single
             # on-demand get_context POST so the tool remains the retrieval
             # lever the manual-mode contract advertises.
-            if not has_context and sid and adapter._context_mode == "manual":
+            if (
+                not has_context
+                and sid
+                and not blocked
+                and adapter._context_mode == "manual"
+            ):
                 fetched = await adapter._fetch_recall_context(
-                    session_id=sid, owner=owner
+                    session_id=sid, owner=owner, conn=conn
                 )
                 if isinstance(fetched, dict) and fetched.get("userContext"):
                     payload = fetched
@@ -783,9 +601,10 @@ class LangGraphAdapter:
         model.
 
         Args:
-            valid_pack_ids: the pack ids this agent advertises. If agent
-                cannot fetch self._allowed_pack_ids, an id outside this
-                set is rejected with ``{"status": "invalid_pack"}`` without a call.
+            valid_pack_ids: the pack ids this agent advertises, used when
+                no catalog has been fetched yet. An id outside the
+                allowlist is rejected with ``{"status": "invalid_pack"}``
+                without a call.
             param_defaults: fixed pack ``params`` merged into every call. The
                 model's ``params`` override those keys. A non-empty ``query`` is
                 added as ``params["query"]`` only when ``params`` did not already
@@ -795,9 +614,8 @@ class LangGraphAdapter:
 
         Best-effort by contract: it NEVER raises. Beyond ``invalid_pack`` it
         returns ``{"status": "ok", "context": {...}}`` on success, or
-        ``{"status": "not_ready", "detail": ...}`` on any failure (no owned
-        retrieval client — manager-injection mode or pre-``__aenter__`` — endpoint
-        not deployed, or timeout) — matching the PREVIEW contract in
+        ``{"status": "not_ready", "detail": ...}`` on any failure (no open
+        connection for the turn, endpoint not deployed, or timeout) — matching the PREVIEW contract in
         :data:`agentic_context.CONTEXT_PACK_INSTRUCTION`.
         """
         adapter = self
@@ -873,6 +691,15 @@ class LangGraphAdapter:
                     ),
                 }
 
+            # Resolve the session_id, owner and connection from THIS
+            # invocation's config (the run's thread_id == session_id, and the
+            # owner + connection stream() stamped alongside it) — the same
+            # resolution make_context_retrieval_tool uses.
+            configurable = (config or {}).get("configurable") or {}
+            sid = configurable.get("thread_id")  # never another owner's last session
+            conn = adapter._connection_for(sid, configurable) if sid else None
+            resolved_owner = configurable.get("agentic_owner_id")
+
             # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when
             # the model omits ``context_pack_version`` and the cached catalog
             # has one for this pack, fill it in.
@@ -906,21 +733,10 @@ class LangGraphAdapter:
                     "detail": reason,
                 }
 
-            # Only the self-driving path owns a retrieval client; under
-            # manager-injection (or before __aenter__) there's nothing to call.
-            client = adapter._owned_retrieval_client
-            if client is None:
-                return not_ready("no owned retrieval client (manager-injection mode)")
-
-            # Resolve the session_id AND owner from THIS invocation's config (the
-            # run's thread_id == session_id, and the owner stream() stamped
-            # alongside it) — the same resolution make_context_retrieval_tool uses.
-            configurable = (config or {}).get("configurable") or {}
-            sid = configurable.get("thread_id") or adapter._last_session_id
             if not sid:
                 return not_ready("no active conversation for this turn")
-            owner = configurable.get("agentic_owner_id")
-            resolved_owner = owner if owner is not None else adapter._owner_for_session(sid)
+            if conn is None:
+                return not_ready("no open connection for this turn")
             if not resolved_owner:
                 # Parity with Claude/ADK: no owner resolved for this turn → skip
                 # the round-trip (the server would only reject a blank owner).
@@ -936,13 +752,13 @@ class LangGraphAdapter:
                 context_pack_id, sorted(sent), context_pack_version,
             )
             try:
-                payload = await client.get_context_pack(
+                payload = await conn.retrieval.get_context_pack(
                     sid,
                     resolved_owner,
                     adapter.agent_id,
                     context_pack_id,
                     params=sent,
-                    owner_type=adapter._owner_type,
+                    owner_type=conn.owner_type,
                     context_pack_version=context_pack_version,
                     timeout=timeout,
                 )
@@ -1006,7 +822,9 @@ class LangGraphAdapter:
             )
         return StructuredTool.from_function(coroutine=get_context_pack)
 
-    async def get_context_pack_instruction(self, session_id: str) -> str:
+    async def get_context_pack_instruction(
+        self, session_id: str, *, auth: PerCallAuth | None = None
+    ) -> str:
         """Return the context-pack instruction pinned for ``session_id``.
 
         :meth:`stream` / :meth:`run` already add this (with the pack
@@ -1016,19 +834,24 @@ class LangGraphAdapter:
         (``GET /api/v1/agentic/prompts/system/context_pack_instruction``);
         a miss or failure pins the bundled
         :data:`agentic_context.CONTEXT_PACK_INSTRUCTION` for that session.
-        With no retrieval client (before ``async with`` under ``auth=``, or
-        manager-injection without ``retrieval_client=``) it returns the
-        bundled text without pinning.
+        Fetches through ``auth=``'s connection; with no ``auth=`` it
+        returns the bundled text without pinning.
         """
-        # Prefer the caller-supplied client (manager-injection mode) over
-        # the adapter-owned one. Explicit ``is not None``: a truthy test
-        # would skip an injected client whose ``__bool__`` returns False.
-        client = (
-            self._injected_retrieval_client
-            if self._injected_retrieval_client is not None
-            else self._owned_retrieval_client
-        )
+        conn = await self._connection_for_call(session_id, auth)
+        return await self._context_pack_instruction(session_id, conn)
+
+    async def _context_pack_instruction(
+        self, session_id: str, conn: Connection | None
+    ) -> str:
+        client = conn.retrieval if conn is not None else None
         return await self._context_pack_prompt.get(session_id, client)
+
+    async def _connection_for_call(
+        self, session_id: str | None, auth: Any
+    ) -> Connection | None:
+        """The connection an owner-less public read runs on (``None``: none)."""
+        self._check_entered()
+        return await self._conns.read_connection(auth)
 
     def default_tools(self) -> list[BaseTool]:
         """SDK-provided tools to splat into your agent's tool list.
@@ -1052,14 +875,10 @@ class LangGraphAdapter:
           etc.). The ids come from the ``agentic-context-pack-list``
           SystemMessage; invalid ids are rejected without a round trip.
 
-        Returns ``[]`` under manager-injection (the injected ``session_manager``
-        owns retrieval, so there's no owned client to back either tool). The
-        individual factories (``make_context_retrieval_tool`` /
-        ``make_get_context_pack_tool``) remain public for callers who want a
-        tool regardless of mode.
+        The individual factories (``make_context_retrieval_tool`` /
+        ``make_get_context_pack_tool``) remain public for callers who want
+        just one of them.
         """
-        if not self._install_recall_tool:
-            return []
         return [
             self.make_context_retrieval_tool(),
             self.make_get_context_pack_tool([]),
@@ -1070,14 +889,11 @@ class LangGraphAdapter:
 
         The instruction slot is set by ``context_mode`` in :func:`_resolve_context_mode`:
 
-        - tool off (manager-injection)     → ``None`` (never inject)
         - ``auto``     (instruction ``None``) → the built-in default prompt
         - ``per-turn`` (instruction ``None``) → the built-in default prompt
         - ``manual``   (instruction ``""``)   → ``None`` (tool registered, no
           prompting — the customer owns it)
         """
-        if not self._install_recall_tool:
-            return None
         if self._recall_tool_instruction is None:
             return _RECALL_TOOL_SYSTEM_INSTRUCTION
         if self._recall_tool_instruction == "":
@@ -1100,17 +916,25 @@ class LangGraphAdapter:
         )
         return {**inputs, "messages": [msg, *inputs.get("messages", [])]}
 
-    async def get_context_pack_list(self) -> dict[str, Any] | None:
+    async def get_context_pack_list(
+        self, *, auth: PerCallAuth | None = None
+    ) -> dict[str, Any] | None:
         """Fetch this agent's available CONTEXT PACK list (get_context_pack_list).
 
-        Best-effort — returns ``None`` when there is no owned retrieval client
-        (manager-injection mode) or the read fails.
+        Runs on ``auth=``'s connection. Best-effort — returns ``None`` with
+        no ``auth=`` or when the read fails.
         """
-        client = self._owned_retrieval_client
-        if client is None:
+        return await self._fetch_context_pack_list(
+            await self._connection_for_call(None, auth)
+        )
+
+    async def _fetch_context_pack_list(
+        self, conn: Connection | None
+    ) -> dict[str, Any] | None:
+        if conn is None:
             return None
         try:
-            return await client.get_context_pack_list(agent_id=self.agent_id)
+            return await conn.retrieval.get_context_pack_list(agent_id=self.agent_id)
         except Exception as e:
             logger.warning(
                 "[LangGraph] get_context_pack_list failed (best-effort); "
@@ -1119,7 +943,12 @@ class LangGraphAdapter:
             return None
 
     async def _maybe_inject_context_pack_list(
-        self, inputs: Any, *, is_open: bool = False, session_id: str | None = None
+        self,
+        inputs: Any,
+        *,
+        conn: Connection,
+        is_open: bool = False,
+        session_id: str | None = None,
     ) -> Any:
         """Fetches and injects this agent's authorized CONTEXT PACK list into system instructions.
 
@@ -1133,7 +962,7 @@ class LangGraphAdapter:
         if not isinstance(inputs, dict):
             return inputs
         if is_open:
-            new_context_pack_list = await self.get_context_pack_list()
+            new_context_pack_list = await self._fetch_context_pack_list(conn)
             if new_context_pack_list is not None:
                 new_context_pack_id_map = {}
                 new_pack_versions: dict[str, int] = {}
@@ -1165,6 +994,8 @@ class LangGraphAdapter:
                         entry["version"] = version
                         new_pack_versions[pack_id] = version
                     new_context_pack_id_map[pack_id] = entry
+                # One catalog per adapter: the context-pack list depends only
+                # on the agent, not on which user's connection fetched it.
                 self._allowed_pack_ids = set(new_context_pack_id_map)
                 self._allowed_context_pack_list = (
                     f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(new_context_pack_id_map)}"
@@ -1176,7 +1007,7 @@ class LangGraphAdapter:
         instruction = None
         if self._allowed_pack_ids:
             instruction = (
-                await self.get_context_pack_instruction(session_id)
+                await self._context_pack_instruction(session_id, conn)
                 if session_id is not None else CONTEXT_PACK_INSTRUCTION
             )
         content = "\n\n".join(
@@ -1191,7 +1022,11 @@ class LangGraphAdapter:
         }
 
     async def _fetch_recall_context(
-        self, *, session_id: str | None = None, owner: str | None = None
+        self,
+        *,
+        conn: Connection,
+        session_id: str | None = None,
+        owner: str | None = None,
     ) -> dict[str, Any] | None:
         """Issue a single on-demand ``get_context`` POST and return the payload.
 
@@ -1200,24 +1035,21 @@ class LangGraphAdapter:
         unseeded. Threads only the four identifier fields the server accepts
         (``conversation_id`` + ``owner_id`` + ``agent_id`` + ``owner_type``).
 
-        Best-effort — returns ``None`` if there is no owned retrieval client,
-        the session can't be resolved, or the read fails.
+        Best-effort — returns ``None`` if the session can't be resolved or the
+        read fails.
         """
-        client = self._owned_retrieval_client
-        sid = session_id or self._last_session_id
-        if client is None or not sid:
+        sid = session_id
+        if not sid:
             return None
-        if owner is None:
-            owner = self._owner_for_session(sid)
         if not owner:
             # No resolvable tenant — decline rather than a blank-scoped read.
             return None
         try:
-            return await client.get_context(
+            return await conn.retrieval.get_context(
                 conversation_id=sid,
                 owner_id=owner,
                 agent_id=self.agent_id,
-                owner_type=self._owner_type,
+                owner_type=conn.owner_type,
             )
         except Exception:
             logger.exception(
@@ -1227,56 +1059,10 @@ class LangGraphAdapter:
             return None
 
     async def __aenter__(self) -> LangGraphAdapter:
-        """Open owned clients. Only valid in self-driving mode.
-
-        When the adapter was constructed with a ``ContextAuth`` (either passed
-        directly or built from raw credentials), this is where the first
-        token exchange happens: ``aget_token()`` yields ``(token, base_url)``
-        which seeds two freshly-built clients. The clients are then
-        ``auth.attach()``-ed so future refreshes propagate without each
-        request having to re-read the token.
-        """
-        if not self._self_driving:
-            raise RuntimeError(
-                "`async with adapter:` is only valid in self-driving mode "
-                "(no session_manager passed). Manage your manager and clients "
-                "yourself when injecting a SessionManager."
-            )
-        if self._auth is not None and self._owned_ingest_client is None:
-            token, base_url = await self._auth.aget_token()
-            # ApiKeyAuth resolves agent_id from the secret bundle during the
-            # token fetch above. Adopt it as our default when the caller didn't
-            # pass one. Only overwrite a deferred (empty) id — an
-            # explicit constructor agent_id always wins.
-            if self._agent_id_deferred:
-                resolved_agent_id = getattr(self._auth, "agent_id", "") or ""
-                if not resolved_agent_id:
-                    raise ValueError(
-                        "agent_id is required but the secret server returned no "
-                        "agentId for this api_key; pass agent_id= to "
-                        "LangGraphAdapter(...)."
-                    )
-                self.agent_id = resolved_agent_id
-                self._agent_participant_id = self.agent_id
-                self._agent_id_deferred = False
-            self._owned_ingest_client = AsyncIngestionClient(
-                base_url=base_url,
-                api_key=token,
-                dataspace=self._resolved_dataspace,
-                auth=self._auth,
-            )
-            self._owned_retrieval_client = AsyncRetrievalClient(
-                base_url=base_url,
-                api_key=token,
-                dataspace=self._resolved_dataspace,
-                auth=self._auth,
-            )
-            self._auth.attach(self._owned_ingest_client)
-            self._auth.attach(self._owned_retrieval_client)
-        assert self._owned_ingest_client is not None
-        assert self._owned_retrieval_client is not None
-        await self._owned_ingest_client.__aenter__()
-        await self._owned_retrieval_client.__aenter__()
+        """Enter the adapter. Holds no credentials, so nothing opens here:
+        each auth's connection opens on its first call."""
+        if self._conns.closed:
+            raise RuntimeError("LangGraphAdapter is closed; build a new one")
         self._aenter_called = True
         return self
 
@@ -1286,87 +1072,97 @@ class LangGraphAdapter:
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> None:
-        """Drain pending work, close manager, then close owned clients.
+        """Same as :meth:`close`."""
+        await self.close()
 
-        No-op when ``__aenter__`` never succeeded so a failed enter does not
-        cascade into a double-close.
+    async def close(self) -> None:
+        """Flush unfinished turns, close every session manager and connection.
+
+        Idempotent; local cleanup only (no Beacon call). A no-op when
+        ``__aenter__`` never succeeded, so a failed enter does not cascade
+        into a double-close. The adapter can't be reopened afterwards.
         """
         if not self._aenter_called:
             return
+        first = not self._conns.close_started
+
+        async def leftovers() -> None:
+            # Anything left (none expected): flush, then close.
+            await self._flush_active_turns()
+            managers = list(self._owned_managers.values())
+            self._owned_managers.clear()
+            await self._close_managers(managers)
+
         try:
-            await self._async_close()
+            # Each connection flushes its own unfinished turns and closes its
+            # managers before its clients close.
+            # Runs once; an overlapping close() waits for it.
+            await self._conns.aclose(prepare=self._context_pack_prompt.clear, finish=leftovers)
         finally:
-            assert self._owned_retrieval_client is not None
-            assert self._owned_ingest_client is not None
-            try:
-                await self._owned_retrieval_client.__aexit__(exc_type, exc_val, exc_tb)
-            finally:
-                await self._owned_ingest_client.__aexit__(exc_type, exc_val, exc_tb)
+            # Always fire on_session_end (once) — observability must not skip on error.
+            if first:
+                _safe_call(self._on_session_end, self._last_session_id)
 
-    @property
-    def mode(self) -> Literal["stream", "snapshot"]:
-        """``"stream"`` when constructed with ``graph=``; ``"snapshot"`` otherwise.
+    # ─── policy-driven context fetch ────────────────────
 
-        Streaming-mode adapters can also serve ``snapshot()`` reads from the
-        live graph; the mode label reflects construction, not capability.
+    @staticmethod
+    def _fresh_policy_state(
+        *, last_user_text: str | None = None, turn_idx: int = 0
+    ) -> dict[str, Any]:
+        return {
+            "last_payload": None,
+            "last_fetched_at": None,
+            "last_user_text": last_user_text,
+            "turn_idx": turn_idx,
+        }
+
+    def _policy_key(
+        self, session_id: str, owner: str | None, tenant: str = ""
+    ) -> tuple[str, str, str, str]:
+        return (owner or "", self.agent_id, session_id, tenant)
+
+    @classmethod
+    def _insert_policy_state(
+        cls, key: tuple[str, str, str, str], state: dict[str, Any]
+    ) -> None:
+        """Insert under the lock (caller holds it) and evict LRU entries past the cap.
+
+        ``> cap`` (not ``>=``) so the cap is the maximum allowed size. Loop
+        because callers can lower ``_MAX_SHARED_POLICY_STATE`` at runtime; a
+        single ``popitem`` wouldn't catch up.
         """
-        return "stream" if self._graph is not None else "snapshot"
-
-    # ─── self-driving context fetch (path 3 only) ────────────────────
+        cls._SHARED_POLICY_STATE[key] = state
+        while len(cls._SHARED_POLICY_STATE) > cls._MAX_SHARED_POLICY_STATE:
+            cls._SHARED_POLICY_STATE.popitem(last=False)
 
     def _policy_state_for(
-        self, session_id: str, owner: str | None = None
+        self, session_id: str, owner: str | None = None, *, tenant: str = ""
     ) -> dict[str, Any]:
-        """Return the policy state dict for ``(owner, session_id)``.
+        """Return the policy state dict for ``(owner, session_id, tenant)``.
 
-        Self-driving mode looks up a process-shared LRU keyed by
-        ``(owner_id, agent_id, session_id)`` so per-request adapters share
-        ``last_fetched_at`` and ``turn_idx`` across their short lifetimes.
-        On hit the entry is bumped to the most-recent end; on miss a fresh
-        seed dict is inserted and, if the map exceeds
-        ``_MAX_SHARED_POLICY_STATE``, the least-recently-used entry is
-        evicted. Other modes use the per-instance dict (one map per
-        adapter; nothing to evict).
+        Looks up a process-shared LRU keyed by ``(owner_id, agent_id,
+        session_id, tenant)`` so per-request adapters share ``last_fetched_at`` and
+        ``turn_idx`` across their short lifetimes. On hit the entry is bumped
+        to the most-recent end; on miss a fresh seed dict is inserted and, if
+        the map exceeds ``_MAX_SHARED_POLICY_STATE``, the least-recently-used
+        entry is evicted.
 
-        ``owner`` defaults to the constructor ``owner_id`` when omitted; with
-        per-call owner_id ``stream()`` passes the resolved per-turn
-        tenant so two owners reusing a session string keep separate state.
+        ``stream()`` passes the resolved per-turn owner so two owners reusing
+        a session string keep separate state.
         """
-        owner = owner if owner is not None else self._owner_id
-        if self._self_driving and owner:
-            key = (owner, self.agent_id, session_id)
-            cls = type(self)
-            with cls._SHARED_POLICY_LOCK:
-                state = cls._SHARED_POLICY_STATE.get(key)
-                if state is not None:
-                    cls._SHARED_POLICY_STATE.move_to_end(key)
-                    return state
-                state = {
-                    "last_payload": None,
-                    "last_fetched_at": None,
-                    "last_user_text": None,
-                    "turn_idx": 0,
-                }
-                cls._SHARED_POLICY_STATE[key] = state
-                # Evict the LRU entry(s) until under cap. ``> cap`` (not
-                # ``>=``) so the cap is the maximum allowed size, not one
-                # less. Loop because callers can lower ``_MAX_SHARED_POLICY_STATE``
-                # at runtime; a single ``popitem`` wouldn't catch up.
-                while len(cls._SHARED_POLICY_STATE) > cls._MAX_SHARED_POLICY_STATE:
-                    cls._SHARED_POLICY_STATE.popitem(last=False)
+        key = self._policy_key(session_id, owner, tenant)
+        cls = type(self)
+        with cls._SHARED_POLICY_LOCK:
+            state = cls._SHARED_POLICY_STATE.get(key)
+            if state is not None:
+                cls._SHARED_POLICY_STATE.move_to_end(key)
                 return state
-        return self._context_state.setdefault(
-            session_id,
-            {
-                "last_payload": None,
-                "last_fetched_at": None,
-                "last_user_text": None,
-                "turn_idx": 0,
-            },
-        )
+            state = self._fresh_policy_state()
+            cls._insert_policy_state(key, state)
+            return state
 
     def _policy_state_get(
-        self, session_id: str, owner: str | None = None
+        self, session_id: str, owner: str | None = None, *, tenant: str = ""
     ) -> dict[str, Any] | None:
         """Read-only counterpart to :meth:`_policy_state_for`.
 
@@ -1375,15 +1171,17 @@ class LangGraphAdapter:
         callers may still mutate the returned dict's fields; that is fine
         because :meth:`_commit_policy_turn` only writes monotonic counters.
         """
-        owner = owner if owner is not None else self._owner_id
-        if self._self_driving and owner:
-            key = (owner, self.agent_id, session_id)
-            with type(self)._SHARED_POLICY_LOCK:
-                return type(self)._SHARED_POLICY_STATE.get(key)
-        return self._context_state.get(session_id)
+        key = self._policy_key(session_id, owner, tenant)
+        with type(self)._SHARED_POLICY_LOCK:
+            return type(self)._SHARED_POLICY_STATE.get(key)
 
     def _policy_state_write(
-        self, session_id: str, updates: dict[str, Any], owner: str | None = None
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+        owner: str | None = None,
+        *,
+        tenant: str = "",
     ) -> None:
         """Atomically re-resolve and update the policy-state entry for ``session_id``.
 
@@ -1401,53 +1199,29 @@ class LangGraphAdapter:
         stored in the map. Callers must compute any race-loss decisions
         before calling — this helper unconditionally applies ``updates``.
         """
-        owner = owner if owner is not None else self._owner_id
-        if self._self_driving and owner:
-            key = (owner, self.agent_id, session_id)
-            cls = type(self)
-            with cls._SHARED_POLICY_LOCK:
-                state = cls._SHARED_POLICY_STATE.get(key)
-                if state is None:
-                    # Was evicted during the await window. Re-seed with the
-                    # base shape and apply LRU eviction so the cap holds.
-                    state = {
-                        "last_payload": None,
-                        "last_fetched_at": None,
-                        "last_user_text": None,
-                        "turn_idx": 0,
-                    }
-                    cls._SHARED_POLICY_STATE[key] = state
-                    while len(cls._SHARED_POLICY_STATE) > cls._MAX_SHARED_POLICY_STATE:
-                        cls._SHARED_POLICY_STATE.popitem(last=False)
-                else:
-                    cls._SHARED_POLICY_STATE.move_to_end(key)
-                state.update(updates)
-            return
-        # Manager-injection mode: no LRU, just per-instance dict. Still
-        # re-resolve under no contention — keeps the call site uniform.
-        state = self._context_state.get(session_id)
-        if state is None:
-            state = {
-                "last_payload": None,
-                "last_fetched_at": None,
-                "last_user_text": None,
-                "turn_idx": 0,
-            }
-            self._context_state[session_id] = state
-        state.update(updates)
+        key = self._policy_key(session_id, owner, tenant)
+        cls = type(self)
+        with cls._SHARED_POLICY_LOCK:
+            state = cls._SHARED_POLICY_STATE.get(key)
+            if state is None:
+                # Was evicted during the await window. Re-seed with the
+                # base shape and apply LRU eviction so the cap holds.
+                state = self._fresh_policy_state()
+                cls._insert_policy_state(key, state)
+            else:
+                cls._SHARED_POLICY_STATE.move_to_end(key)
+            state.update(updates)
 
-    def _policy_state_pop(self, session_id: str, owner: str | None = None) -> None:
-        """Drop policy state for ``(owner, session_id)`` from whichever store owns it."""
-        owner = owner if owner is not None else self._owner_id
-        if self._self_driving and owner:
-            key = (owner, self.agent_id, session_id)
-            with type(self)._SHARED_POLICY_LOCK:
-                type(self)._SHARED_POLICY_STATE.pop(key, None)
-            return
-        self._context_state.pop(session_id, None)
+    def _policy_state_pop(
+        self, session_id: str, owner: str | None = None, *, tenant: str = ""
+    ) -> None:
+        """Drop policy state for ``(owner, session_id, tenant)``."""
+        key = self._policy_key(session_id, owner, tenant)
+        with type(self)._SHARED_POLICY_LOCK:
+            type(self)._SHARED_POLICY_STATE.pop(key, None)
 
     async def _maybe_fetch_and_inject_context(
-        self, inputs: Any, session_id: str, owner: str | None = None
+        self, inputs: Any, session_id: str, owner: str, conn: Connection
     ) -> Any:
         """Consult the policy and inject a SystemMessage when it says to fetch.
 
@@ -1470,37 +1244,17 @@ class LangGraphAdapter:
         """
         if not isinstance(inputs, dict):
             return inputs
-        if self._owned_retrieval_client is None:
-            return inputs
 
-        owner = owner if owner is not None else self._owner_id
-
-        # Snapshot policy state under the lock: the seeding path in
-        # _policy_state_for already holds the lock; this read mirrors that
-        # so we never observe a torn entry.
+        # Snapshot policy state under the lock so we never observe a torn entry.
+        key = self._policy_key(session_id, owner, _tenant_of(conn))
         cls = type(self)
-        if self._self_driving and owner:
-            key = (owner, self.agent_id, session_id)
-            with cls._SHARED_POLICY_LOCK:
-                state = cls._SHARED_POLICY_STATE.get(key)
-                if state is None:
-                    state = {
-                        "last_payload": None,
-                        "last_fetched_at": None,
-                        "last_user_text": None,
-                        "turn_idx": 0,
-                    }
-                    cls._SHARED_POLICY_STATE[key] = state
-                    while len(cls._SHARED_POLICY_STATE) > cls._MAX_SHARED_POLICY_STATE:
-                        cls._SHARED_POLICY_STATE.popitem(last=False)
-                else:
-                    cls._SHARED_POLICY_STATE.move_to_end(key)
-                snapshot_turn_idx = int(state["turn_idx"])
-                snapshot_last_user_text = state["last_user_text"]
-                snapshot_last_payload = state["last_payload"]
-                snapshot_last_fetched_at = state["last_fetched_at"]
-        else:
-            state = self._policy_state_for(session_id, owner)
+        with cls._SHARED_POLICY_LOCK:
+            state = cls._SHARED_POLICY_STATE.get(key)
+            if state is None:
+                state = self._fresh_policy_state()
+                cls._insert_policy_state(key, state)
+            else:
+                cls._SHARED_POLICY_STATE.move_to_end(key)
             snapshot_turn_idx = int(state["turn_idx"])
             snapshot_last_user_text = state["last_user_text"]
             snapshot_last_payload = state["last_payload"]
@@ -1522,11 +1276,11 @@ class LangGraphAdapter:
 
         if should_fetch:
             try:
-                payload = await self._owned_retrieval_client.get_context(
+                payload = await conn.retrieval.get_context(
                     conversation_id=session_id,
                     owner_id=owner,
                     agent_id=self.agent_id,
-                    owner_type=self._owner_type,
+                    owner_type=conn.owner_type,
                 )
             except Exception:
                 logger.exception(
@@ -1549,66 +1303,42 @@ class LangGraphAdapter:
                         **inputs,
                         "messages": [msg, *inputs.get("messages", [])],
                     }
-            # Commit fetch-state via the helper so the write lands in the
-            # entry currently stored in the map — even if our original
-            # entry was evicted while we were awaiting the GET. The
-            # helper re-resolves under the lock and re-seeds on eviction.
-            # Race-loss check: if another worker has already stamped
-            # ``last_fetched_at`` (we lost the race while awaiting), skip
-            # the write-back rather than clobbering a potentially-fresher
-            # payload with our older one. Compute the decision against
-            # the *current* entry under the lock so we don't read a stale
-            # snapshot. Only stamp fetch-state when a fetch actually
-            # happened, so a cancelled cached miss doesn't starve
+            # Commit fetch-state against the entry currently stored in the
+            # map — even if our original entry was evicted while we were
+            # awaiting the GET. Race-loss check: if another worker has already
+            # stamped ``last_fetched_at`` (we lost the race while awaiting),
+            # skip the write-back rather than clobbering a potentially-fresher
+            # payload with our older one. Only stamp fetch-state when a fetch
+            # actually happened, so a cancelled cached miss doesn't starve
             # subsequent turns of a real fetch.
-            if self._self_driving and owner:
-                key = (owner, self.agent_id, session_id)
-                with cls._SHARED_POLICY_LOCK:
-                    current = cls._SHARED_POLICY_STATE.get(key)
-                    if current is None:
-                        # Evicted during the await. Re-seed and apply our
-                        # write — we are the only known fetcher for this
-                        # key (the evicted entry's writer would have
-                        # re-seeded too), so trample is acceptable here.
-                        current = {
-                            "last_payload": payload,
-                            "last_fetched_at": datetime.now(timezone.utc),
-                            "last_user_text": None,
-                            "turn_idx": 0,
-                        }
-                        cls._SHARED_POLICY_STATE[key] = current
-                        while len(cls._SHARED_POLICY_STATE) > cls._MAX_SHARED_POLICY_STATE:
-                            cls._SHARED_POLICY_STATE.popitem(last=False)
-                    else:
-                        cls._SHARED_POLICY_STATE.move_to_end(key)
-                        if (
-                            current["last_fetched_at"] is None
-                            or current["last_fetched_at"] == snapshot_last_fetched_at
-                        ):
-                            current["last_payload"] = payload
-                            current["last_fetched_at"] = datetime.now(timezone.utc)
-            else:
-                # Manager-injection mode: per-instance dict, no LRU pressure,
-                # but apply the same race-loss semantics for parity.
-                current = self._context_state.get(session_id)
+            with cls._SHARED_POLICY_LOCK:
+                current = cls._SHARED_POLICY_STATE.get(key)
                 if current is None:
-                    current = {
-                        "last_payload": payload,
-                        "last_fetched_at": datetime.now(timezone.utc),
-                        "last_user_text": None,
-                        "turn_idx": 0,
-                    }
-                    self._context_state[session_id] = current
-                elif (
-                    current["last_fetched_at"] is None
-                    or current["last_fetched_at"] == snapshot_last_fetched_at
-                ):
+                    # Evicted during the await. Re-seed and apply our write —
+                    # we are the only known fetcher for this key (the evicted
+                    # entry's writer would have re-seeded too), so trample is
+                    # acceptable here.
+                    current = self._fresh_policy_state()
                     current["last_payload"] = payload
                     current["last_fetched_at"] = datetime.now(timezone.utc)
+                    cls._insert_policy_state(key, current)
+                else:
+                    cls._SHARED_POLICY_STATE.move_to_end(key)
+                    if (
+                        current["last_fetched_at"] is None
+                        or current["last_fetched_at"] == snapshot_last_fetched_at
+                    ):
+                        current["last_payload"] = payload
+                        current["last_fetched_at"] = datetime.now(timezone.utc)
         return inputs
 
     def _commit_policy_turn(
-        self, session_id: str, user_text: str | None, owner: str | None = None
+        self,
+        session_id: str,
+        user_text: str | None,
+        owner: str | None = None,
+        *,
+        tenant: str = "",
     ) -> None:
         """Advance per-session policy counters after a user record yields.
 
@@ -1624,51 +1354,30 @@ class LangGraphAdapter:
         as the write so concurrent stream() calls on the same session
         can't lose a turn or trample each other's bookkeeping.
         """
-        owner = owner if owner is not None else self._owner_id
-        if self._self_driving and owner:
-            key = (owner, self.agent_id, session_id)
-            cls = type(self)
-            with cls._SHARED_POLICY_LOCK:
-                state = cls._SHARED_POLICY_STATE.get(key)
-                if state is None:
-                    # Evicted between the user-record yield and this
-                    # commit (or no fetch ever ran for this session).
-                    # Re-seed so the increment lands in the live map.
-                    state = {
-                        "last_payload": None,
-                        "last_fetched_at": None,
-                        "last_user_text": user_text,
-                        "turn_idx": 1,
-                    }
-                    cls._SHARED_POLICY_STATE[key] = state
-                    while len(cls._SHARED_POLICY_STATE) > cls._MAX_SHARED_POLICY_STATE:
-                        cls._SHARED_POLICY_STATE.popitem(last=False)
-                else:
-                    cls._SHARED_POLICY_STATE.move_to_end(key)
-                    state["last_user_text"] = user_text
-                    state["turn_idx"] = int(state["turn_idx"]) + 1
-            return
-        # Manager-injection mode: per-instance dict; no concurrent writers
-        # from other workers, so a plain mutate is safe.
-        state = self._context_state.get(session_id)
-        if state is None:
-            self._context_state[session_id] = {
-                "last_payload": None,
-                "last_fetched_at": None,
-                "last_user_text": user_text,
-                "turn_idx": 1,
-            }
-            return
-        state["last_user_text"] = user_text
-        state["turn_idx"] = int(state["turn_idx"]) + 1
+        key = self._policy_key(session_id, owner, tenant)
+        cls = type(self)
+        with cls._SHARED_POLICY_LOCK:
+            state = cls._SHARED_POLICY_STATE.get(key)
+            if state is None:
+                # Evicted between the user-record yield and this commit (or no
+                # fetch ever ran for this session). Re-seed so the increment
+                # lands in the live map.
+                cls._insert_policy_state(
+                    key, self._fresh_policy_state(last_user_text=user_text, turn_idx=1)
+                )
+            else:
+                cls._SHARED_POLICY_STATE.move_to_end(key)
+                state["last_user_text"] = user_text
+                state["turn_idx"] = int(state["turn_idx"]) + 1
 
     # ─── snapshot ────────────────────────────────────────────────────
 
     def snapshot(self, session_id: str) -> list[Record]:
         """Return all records for ``session_id`` in chronological order.
 
-        - ``graph=`` mode: reads ``graph.get_state(cfg).values["messages"]``.
-        - ``pickle_path=`` mode: deserializes the on-disk ``StateSnapshot``.
+        Reads ``graph.get_state(cfg).values["messages"]`` (needs a
+        checkpointer). A pure read: no Beacon traffic and no connection — send
+        the result with :meth:`ingest`.
 
         Branches on message type:
           - ``HumanMessage``                              → ``user_message``
@@ -1679,21 +1388,12 @@ class LangGraphAdapter:
           - other ``BaseMessage`` (e.g. ``SystemMessage``) → ``agent_reasoning`` (Trace fallback)
 
         All snapshot records share one ``interaction_id``
-        (``f"turn-{session_id}-snapshot"``) so Beacon groups them.
+        (``f"turn-{session_id}-snapshot"``) so Beacon groups them. A snapshot
+        has no owner: ``user_message`` records carry ``participant_id=None``,
+        and :meth:`ingest` fills in the owner of its ``auth=``.
         """
         self._last_session_id = session_id
-
-        if self._graph is not None:
-            cfg = _translate_session_id(session_id)
-            state = self._graph.get_state(cfg)
-        else:
-            assert self._pickle_path is not None  # narrowed by constructor invariant
-            if not self._allow_pickle:
-                raise ValueError(
-                    "Loading a pickle requires allow_pickle=True; pickle is unsafe — see SDK security docs"
-                )
-            with self._pickle_path.open("rb") as f:
-                state = pickle.load(f)
+        state = self._graph.get_state(_translate_session_id(session_id))
 
         values = getattr(state, "values", None) or {}
         messages = values.get("messages", []) or []
@@ -1727,7 +1427,7 @@ class LangGraphAdapter:
                                 snapshot_state=state,
                             )
                         )
-                    elif content_str and not self._classify_as_reasoning(msg):
+                    elif content_str:
                         records.append(
                             self._record_from_agent_response(
                                 content_str,
@@ -1787,7 +1487,12 @@ class LangGraphAdapter:
     # ─── run / stream ────────────────────────────────────────────────
 
     async def run(
-        self, inputs: Any, *, session_id: str, owner_id: str | None = None
+        self,
+        inputs: Any,
+        *,
+        session_id: str,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> list[Record]:
         """Drive one turn end-to-end and return the emitted records.
 
@@ -1800,18 +1505,32 @@ class LangGraphAdapter:
         Use :meth:`stream` directly when you need to observe records as they
         emit (e.g. server-sent events, audit tap, early-termination logic).
 
-        ``owner_id`` overrides the constructor owner for this turn —
-        see :meth:`stream` for the multi-tenant resolution rules.
+        ``auth`` (required) picks the owner and connection for this turn —
+        see :meth:`stream`.
         """
         records: list[Record] = []
-        async for record in self.stream(inputs, session_id, owner_id=owner_id):
+        async for record in self.stream(
+            inputs, session_id, owner_id=owner_id, auth=auth
+        ):
             records.append(record)
         return records
 
     async def stream(
-        self, inputs: Any, session_id: str, *, owner_id: str | None = None
+        self,
+        inputs: Any,
+        session_id: str,
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> AsyncIterator[Record]:
         """Drive the graph and yield a ``Record`` per turn-relevant event.
+
+        The turn runs on ``auth``'s connection (no ``auth=``:
+        ``ValueError``). The owner is ``auth.xid`` for a ``ContextAuth`` /
+        ``ApiKeyAuth`` (an ``owner_id=`` is ignored) and the signed-in user for
+        a ``UserContextAuth`` (an ``owner_id=`` must match). One session
+        serves one owner: a ``session_id`` already used by another owner
+        raises ``ValueError``.
 
         Steps:
           1. Per-turn ``interaction_id``.
@@ -1830,95 +1549,79 @@ class LangGraphAdapter:
              A turn abandoned without ``aclose()`` is flushed by
              ``close()`` / ``end_session()``.
         """
-        if self._graph is None:
-            raise ValueError(
-                "LangGraphAdapter.stream() requires graph=; got pickle_path= construction"
-            )
-        if self._self_driving and not self._aenter_called:
-            raise RuntimeError(
-                "Self-driving LangGraphAdapter must be used as `async with "
-                "adapter:` so its owned clients are opened before stream()."
-            )
-
         # Convenience: a bare string becomes one human turn.
         if isinstance(inputs, str):
             inputs = {"messages": [("human", inputs)]}
 
-        # Resolve the owner for this turn (per-call arg > constructor
-        # default > ValueError) and record it for the session so the owner-less
-        # read paths (recall tool, context seed) and _mgr_for can recover
-        # it from just a session_id. Only self-driving mode owns the manager and
-        # posts on the adapter's behalf; the manager-injected paths carry their
-        # own owner on the injected manager, so we don't require one here.
-        owner: str | None = None
-        if self._self_driving:
-            owner = self._resolve_owner(owner_id)
-            self._session_owner[session_id] = owner
-        elif owner_id is not None:
-            raise ValueError(
-                "owner_id= is only valid in self-driving mode; the "
-                "manager-injected paths carry the owner on the injected manager."
-            )
+        # Resolve this turn's owner and connection from its auth.
+        owner, conn = await self._resolve_call(session_id, owner_id, auth)
 
-        # 1. Per-turn interaction_id — keyed by session_id so
-        #    concurrent streams on different sessions don't clobber each
-        #    other's counters / interaction ids.
-        turn_idx = self._turn_idx.get(session_id, 0)
-        interaction_id = f"turn-{session_id}-{turn_idx}"
-        self._current_interaction_id[session_id] = interaction_id
-        self._turn_idx[session_id] = turn_idx + 1
+        # 1. Per-turn interaction_id. Unique per turn (not a counter), so a
+        #    session resumed after end_session() never reuses an earlier
+        #    turn's id and gets grouped with it in Beacon.
+        interaction_id = f"turn-{session_id}-{uuid4().hex[:12]}"
+        is_open = session_id not in self._opened_sessions
+        self._opened_sessions.add(session_id)
         self._last_session_id = session_id
-
-        # Self-driving mode: consult the policy and inject context BEFORE the
-        # graph runs. Best-effort — a Beacon outage degrades to "no context"
-        # rather than aborting the user-facing turn.
-        if self._self_driving:
-            inputs = await self._maybe_fetch_and_inject_context(
-                inputs, session_id, owner
-            )
-
-        inputs = await self._maybe_inject_context_pack_list(
-            inputs, is_open=(turn_idx == 0), session_id=session_id
-        )
-
-        # Recall-tool mode: prepend the tool-guidance SystemMessage so it
-        # sits ahead of the context block. A stable message id lets the
-        # add_messages reducer replace (not duplicate) it across turns when a
-        # checkpointer is in play. Skipped under manager-injection (tool not
-        # installed) or when the resolved instruction is "" (manual mode —
-        # customer owns their own prompting).
-        inputs = self._maybe_inject_recall_tool_instruction(inputs)
-
-        _safe_call(self._on_session_start, session_id)
-        _safe_call(
-            self._on_turn_start,
-            TurnEvent(
-                session_id=session_id,
-                inputs=inputs,
-                turn_started_at=datetime.now(timezone.utc),
-            ),
-        )
 
         # 2. Translate cfg and register the tool-capture handler. It is always
         #    registered: tool records are captured whether or not a tool hook
         #    is set. It captures the per-turn interaction_id so its records
-        #    route to the correct turn even when concurrent stream() calls
-        #    advance _current_interaction_id.
-        # Thread the turn-resolved owner into the run config so the recall
-        # tool recovers this run's tenant from its own invocation config
-        # (race-free) rather than the process-shared _session_owner map.
-        cfg = _translate_session_id(session_id, owner)
+        #    route to the correct turn even when stream() calls overlap.
+        # Thread the turn-resolved owner and connection into the run config so
+        # the tools recover this run's tenant and credentials from their own
+        # invocation config (race-free).
+        cfg = _translate_session_id(session_id, owner, conn.key)
         handler = _ToolCaptureHandler(self, session_id, interaction_id)
         cfg["callbacks"] = [handler]
 
         # Every record of the turn is collected here and ingested in one
         # batch by the ``finally`` below — or by close()/end_session() if
-        # the caller abandons the generator before it finalizes.
-        turn = _TurnBatch(session_id, owner, handler)
+        # the caller abandons the generator before it finalizes. Registered
+        # before the first await so release()/close() during the context
+        # fetch below sees (and settles) this turn.
+        turn = _TurnBatch(session_id, owner, conn, handler)
         turn_records = turn.records
         self._active_turns.add(turn)
         completed = False
         try:
+            # Consult the policy and inject context BEFORE the graph runs.
+            # Best-effort — a Beacon outage degrades to "no context" rather
+            # than aborting the user-facing turn.
+            inputs = await self._maybe_fetch_and_inject_context(
+                inputs, session_id, owner, conn
+            )
+
+            inputs = await self._maybe_inject_context_pack_list(
+                inputs, conn=conn, is_open=is_open,
+                session_id=session_id,
+            )
+
+            if turn.flushed or conn.closed:
+                # release()/close() ran during the fetches above: the turn
+                # could no longer be ingested, so don't run the graph.
+                raise RuntimeError(
+                    "LangGraphAdapter: this turn's connection was closed "
+                    "(release()/close()) before the graph ran"
+                )
+
+            # Recall-tool mode: prepend the tool-guidance SystemMessage so it
+            # sits ahead of the context block. A stable message id lets the
+            # add_messages reducer replace (not duplicate) it across turns
+            # when a checkpointer is in play. Skipped when the resolved
+            # instruction is "" (manual mode — customer owns their prompting).
+            inputs = self._maybe_inject_recall_tool_instruction(inputs)
+
+            _safe_call(self._on_session_start, session_id)
+            _safe_call(
+                self._on_turn_start,
+                TurnEvent(
+                    session_id=session_id,
+                    inputs=inputs,
+                    turn_started_at=datetime.now(timezone.utc),
+                ),
+            )
+
             # 3. Extract user_message from inputs.
             idx = 0
             user_record = self._record_from_user_input(
@@ -1932,8 +1635,9 @@ class LangGraphAdapter:
                 turn_records.append(user_record)
                 yield user_record
                 idx += 1
-                if self._self_driving:
-                    self._commit_policy_turn(session_id, user_record.content, owner)
+                self._commit_policy_turn(
+                    session_id, user_record.content, owner, tenant=_tenant_of(conn)
+                )
 
             # 4. Drive astream_events. v3 returns an AsyncGraphRunStream whose
             #    .messages projection yields one AsyncChatModelStream per LLM
@@ -1953,7 +1657,9 @@ class LangGraphAdapter:
                     output_msg = await message.output
                     if not text:
                         continue
-                    if _has_pending_tool_calls(output_msg):
+                    if _has_pending_tool_calls(output_msg) and self._classify_as_reasoning(
+                        output_msg
+                    ):
                         record = self._record_from_reasoning(
                             text,
                             session_id=session_id,
@@ -2014,22 +1720,38 @@ class LangGraphAdapter:
         turn.records.extend(turn.handler.drain())
         turn.records.extend(turn.handler.finish_pending())
         turn.sent = len(turn.records)
-        await self._ingest_async(turn.records, turn.owner)
+        if turn.conn.closed:
+            # Defensive: the connection was closed without flushing this turn.
+            self._report_dropped(
+                turn.session_id,
+                RuntimeError(
+                    f"{len(turn.records)} record(s) not ingested: the turn's "
+                    "connection was closed (release()/close())"
+                ),
+            )
+            return
+        await self._ingest_async(turn.records, turn.owner, turn.conn)
 
     def _report_records_after_flush(self, turn: _TurnBatch) -> None:
         """Warn about records a turn produced after close()/end_session() sent it."""
         dropped = len(turn.records) + len(turn.handler.drain()) - turn.sent
         if dropped <= 0:
             return
-        exc = RuntimeError(
-            f"{dropped} record(s) produced after close()/end_session() "
-            f"flushed the turn were not ingested"
+        self._report_dropped(
+            turn.session_id,
+            RuntimeError(
+                f"{dropped} record(s) produced after close()/end_session() "
+                f"flushed the turn were not ingested"
+            ),
         )
-        logger.warning("session %s: %s", turn.session_id, exc)
+
+    def _report_dropped(self, session_id: str, exc: Exception) -> None:
+        """Log ``exc`` and fire ``on_error`` (phase ``ingest``) for records not sent."""
+        logger.warning("session %s: %s", session_id, exc)
         _safe_call(
             self._on_error,
             ErrorEvent(
-                session_id=turn.session_id,
+                session_id=session_id,
                 phase="ingest",
                 exception=exc,
                 occurred_at=datetime.now(timezone.utc),
@@ -2060,42 +1782,36 @@ class LangGraphAdapter:
             if session_id is None or turn.session_id == session_id:
                 await self._flush_turn_reporting(turn)
 
-    # ─── ingest / close — bound to manager flavor at __init__ ────────
+    # ─── ingest / managers ───────────────────────────────────────────
 
     def _mgr_for(
-        self, session_id: str, owner: str | None = None
+        self, session_id: str, owner: str, conn: Connection
     ) -> AsyncSessionManager:
-        """Self-driving mode only: lazily build one manager per ``(session, owner)``.
+        """Lazily build one manager per ``(session, owner, connection)``.
 
-        The same ``session_id`` can be driven for different owners
-        across the adapter's lifetime, so the manager pool is keyed by the
-        ``(session_id, owner)`` pair.
+        The same ``session_id`` can be driven for different owners across the
+        adapter's lifetime, and one owner's records must go out on the
+        connection (credentials) of the call that produced them, so the pool
+        is keyed by all three.
 
-        ``owner`` MUST be threaded in from the turn that resolved it — the
-        stream loop passes its captured owner here. Re-deriving it from
-        :attr:`_session_owner` would be a cross-tenant hazard: that map holds
-        one slot per ``session_id``, so a
-        concurrent turn for the *same* ``session_id`` under a *different* owner
-        can overwrite the slot during the ``await`` between resolving the
-        owner and the ingest, routing this turn's records to the wrong tenant.
-        The ``owner is None`` fallback is only for the public ``ingest()``
-        entry point, which has no turn context to carry.
+        ``owner`` MUST be threaded in from the turn that resolved it, never
+        re-derived from :attr:`_session_owner`.
         """
-        assert self._self_driving
-        assert self._owned_ingest_client is not None
-        if owner is None:
-            owner = self._owner_for_session(session_id)
-        key = (session_id, owner)
+        if conn.closed:
+            raise RuntimeError(
+                "LangGraphAdapter: this connection was closed (release()/close())"
+            )
+        key = (session_id, owner, conn.key)
         existing = self._owned_managers.get(key)
         if existing is not None:
             return existing
         mgr = AsyncSessionManager(
-            self._owned_ingest_client,
+            conn.ingest,
             agent_id=self.agent_id,
             owner_id=owner,
             session_id=session_id,
-            owner_type=self._owner_type,
-            retrieval_client=self._owned_retrieval_client,
+            owner_type=conn.owner_type,
+            retrieval_client=conn.retrieval,
             callbacks=self._ingestion_callbacks,
             agent_participant_variable=self._resolve_agent_participant_variable(),
         )
@@ -2111,109 +1827,72 @@ class LangGraphAdapter:
             return dict(self._agent_participant_variable)
         return {**_AGENT_PARTICIPANT_VARIABLE, "AiAgentApiName": self.agent_id}
 
-    def _sync_ingest(self, records: list[Record]) -> None:
-        assert self._mgr is not None
-        self._mgr.ingest(records)
-
-    async def _async_ingest(
-        self, records: list[Record], owner: str | None = None
+    async def ingest(
+        self,
+        records: list[Record],
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
     ) -> None:
-        if not records:
-            return
-        if self._self_driving:
-            mgr = self._mgr_for(records[0].session_id, owner)
-            await mgr.ingest(records)
-            return
-        assert isinstance(self._mgr, AsyncSessionManager)
-        await self._mgr.ingest(records)
+        """Send ``records`` you built yourself (e.g. from :meth:`snapshot`).
 
-    async def _ingest_async(
-        self, records: list[Record], owner: str | None = None
-    ) -> None:
-        """Internal async ingest used by stream(). Bridges across manager flavors.
-
-        ``owner`` is the turn-resolved tenant; it is threaded through
-        to :meth:`_mgr_for` so concurrent same-session/different-owner turns
-        never route through each other's manager. ``None`` falls back to the
-        per-session lookup (used by the public ``ingest()`` surface, which has
-        no turn context).
+        Non-blocking: delivery runs in the background through the session's
+        manager; :meth:`close` / :meth:`end_session` drain it. All records
+        must share one ``session_id``. The owner and connection resolve
+        from ``auth=`` (required) as in :meth:`stream`, and a session already
+        used by another owner raises ``ValueError``. ``user_message`` records
+        with no ``participant_id`` (all of :meth:`snapshot`'s) are sent with
+        that owner, so Beacon marks them ``role="owner"``.
+        ``ingest([])`` is a no-op.
         """
         if not records:
             return
-        if self._self_driving:
-            mgr = self._mgr_for(records[0].session_id, owner)
-            await mgr.ingest(records)
+        session_ids = {r.session_id for r in records}
+        if len(session_ids) != 1:
+            raise ValueError(
+                "ingest() takes one session's records; got session ids "
+                f"{sorted(session_ids)}"
+            )
+        session_id = records[0].session_id
+        owner, conn = await self._resolve_call(session_id, owner_id, auth)
+        records = [
+            r.model_copy(update={"participant_id": owner})
+            if r.event_type == "user_message" and not r.participant_id else r
+            for r in records
+        ]
+        await self._ingest_async(records, owner, conn)
+
+    async def _ingest_async(
+        self, records: list[Record], owner: str, conn: Connection
+    ) -> None:
+        """Hand one session's records to its ``(session, owner, connection)`` manager."""
+        if not records:
             return
-        if isinstance(self._mgr, AsyncSessionManager):
-            await self._mgr.ingest(records)
-        else:
-            assert self._mgr is not None
-            self._mgr.ingest(records)
-
-    def _sync_close(self) -> None:
-        try:
-            assert self._mgr is not None
-            self._mgr.close()
-        finally:
-            # Always fire on_session_end — observability must not skip on error.
-            _safe_call(self._on_session_end, self._last_session_id)
-
-    async def _async_close(self) -> None:
-        self._context_pack_prompt.clear()
-        try:
-            await self._flush_active_turns()
-            if self._self_driving:
-                # Close every per-session manager the adapter created.
-                managers = list(self._owned_managers.values())
-                self._owned_managers.clear()
-                for mgr in managers:
-                    try:
-                        await mgr.close()
-                    except Exception:
-                        logger.exception(
-                            "owned manager close failed; continuing"
-                        )
-            else:
-                assert isinstance(self._mgr, AsyncSessionManager)
-                await self._mgr.close()
-        finally:
-            # Always fire on_session_end — observability must not skip on error.
-            _safe_call(self._on_session_end, self._last_session_id)
+        await self._mgr_for(records[0].session_id, owner, conn).ingest(records)
 
     async def end_session(self, session_id: str) -> None:
-        """Close and forget the per-session manager for ``session_id``.
+        """Close and forget the per-session manager(s) for ``session_id``.
 
         Long-running adapters (web servers, schedulers) that drive many
         sessions through one adapter instance should call this when a
         session ends so the manager pool doesn't grow unbounded. Drops the
-        per-session ``AsyncSessionManager``, the cached fetch state, and
-        the turn counters so a later ``stream(..., session_id)`` starts
-        fresh. No-op for sessions the adapter never saw.
-
-        Self-driving mode only — the legacy paths don't own the manager.
+        session's managers, the cached fetch state and the owner binding,
+        so a later ``stream(..., session_id)`` starts fresh (its turns get
+        new interaction ids, never an earlier turn's). No-op for sessions the adapter never saw. The auths that
+        served the session stay open: release them with :meth:`release`.
         """
-        if not self._self_driving:
-            raise RuntimeError(
-                "end_session() is only valid in self-driving mode. The "
-                "manager-injected paths don't own the manager."
-            )
         # Land any unfinished turn for this session through its manager
         # before the manager is dropped.
         await self._flush_active_turns(session_id)
-        # The manager pool is keyed by (session_id, owner); drop every
-        # manager for this session_id regardless of which owner(s) drove it.
+        # The manager pool is keyed by (session_id, owner, connection); drop
+        # every manager for this session_id regardless of who drove it.
         keys = [k for k in self._owned_managers if k[0] == session_id]
         managers = [self._owned_managers.pop(k) for k in keys]
-        # Drop policy state for the owner(s) that actually drove this session,
-        # plus the constructor default for the manager-injection-parity path.
-        owners = {k[1] for k in keys}
-        owners.add(self._session_owner.get(session_id, self._owner_id))
-        for owner in owners:
-            self._policy_state_pop(session_id, owner)
-        self._session_owner.pop(session_id, None)
-        self._turn_idx.pop(session_id, None)
-        self._current_interaction_id.pop(session_id, None)
-        self._context_pack_prompt.forget(session_id)
+        # Drop the policy state of the owner this session belongs to.
+        bound = self._session_owner.get(session_id)
+        if bound is not None:
+            self._policy_state_pop(session_id, bound.owner, tenant=bound.tenant)
+        self._forget_session(session_id)
         for mgr in managers:
             try:
                 await mgr.close()
@@ -2272,7 +1951,7 @@ class LangGraphAdapter:
             session_id=session_id,
             agent_id=self.agent_id,
             event_type="user_message",
-            participant_id=self._user_participant_for(session_id, owner),
+            participant_id=owner or None,
             content=text,
             category="Message",
             interaction_id=interaction_id,
@@ -2293,7 +1972,7 @@ class LangGraphAdapter:
             session_id=session_id,
             agent_id=self.agent_id,
             event_type="user_message",
-            participant_id=self._user_participant_for(session_id),
+            participant_id=None,  # ingest() fills in its auth's owner
             content=_translate_content(getattr(msg, "content", "")),
             category="Message",
             interaction_id=interaction_id,
@@ -2503,8 +2182,10 @@ class LangGraphAdapter:
     def _classify_as_reasoning(self, msg: Any) -> bool:
         """Decide whether AIMessage content is reasoning or just incidental text.
 
-        Default heuristic: presence of tool_calls + non-empty content → reasoning.
-        Override via the ``reasoning_classifier`` constructor kwarg.
+        Default: text sent alongside a tool call is an ``agent_reasoning``
+        Trace. Pass ``reasoning_classifier=lambda msg: "reply"`` to record it as
+        an ``agent_response`` Message instead. Applies to :meth:`stream` /
+        :meth:`run` and :meth:`snapshot`.
         """
         if self._reasoning_classifier is not None:
             return self._reasoning_classifier(msg) == "reasoning"
@@ -2525,7 +2206,7 @@ def _safe_call(hook: Callable[..., Any] | None, *args: Any) -> None:
 
 
 def _translate_session_id(
-    session_id: str, owner: str | None = None
+    session_id: str, owner: str | None = None, conn_key: str | None = None
 ) -> dict[str, Any]:
     """SDK ``session_id`` (str) → LangGraph cfg shape.
 
@@ -2537,16 +2218,35 @@ def _translate_session_id(
     When ``owner`` is supplied it is stamped under the private
     ``agentic_owner_id`` key. LangGraph propagates ``configurable`` into every
     child runnable — including tool calls — so the recall tool recovers *this
-    run's* tenant from its own invocation config, race-free, instead of the
-    process-shared ``_session_owner`` map (whose single slot per ``session_id``
-    a concurrent same-session/different-owner turn could overwrite mid-``await``
-    — a cross-tenant read hazard). This mirrors the defence already applied to
-    the write path via ``_mgr_for``.
+    run's* tenant from its own invocation config, race-free. ``conn_key``
+    names the turn's connection
+    the same way, so the tools read through the turn's own credentials.
     """
     configurable: dict[str, Any] = {"thread_id": session_id}
     if owner is not None:
         configurable["agentic_owner_id"] = owner
+    if conn_key is not None:
+        configurable[_CONN_KEY] = conn_key
     return {"configurable": configurable}
+
+
+@dataclass
+class _SessionOwner:
+    """Who a session belongs to, and the connection that last served it."""
+
+    owner: str
+    tenant: str
+    conn_key: str
+
+
+def _tenant_of(conn: Connection | None) -> str:
+    """The Beacon base_url a connection talks to ("" when unknown)."""
+    url = getattr(conn.ingest, "base_url", "") if conn is not None else ""
+    return url if isinstance(url, str) else ""
+
+
+def _scoped(tenant: str, owner: str) -> str:
+    return f"{tenant}\n{owner}"
 
 
 def _translate_event_id(framework_id: Any, session_id: str, idx: int) -> str:
@@ -2556,9 +2256,6 @@ def _translate_event_id(framework_id: Any, session_id: str, idx: int) -> str:
     return f"msg-{session_id}-{idx}"
 
 
-def _translate_role(framework_role: str | None) -> str | None:
-    """LangGraph BaseMessage.type → standardized participant_id (identity for LangGraph)."""
-    return framework_role
 
 
 def _translate_content(framework_content: Any) -> str:
@@ -2612,35 +2309,8 @@ def _coerce_metadata_value(value: Any) -> Any:
     return str(value)
 
 
-def _extract_text(output: Any) -> str:
-    """Pull text from a v3 ``on_chat_model_end`` event payload's output object."""
-    if output is None:
-        return ""
-    content = getattr(output, "content", None)
-    if content is None and isinstance(output, dict):
-        content = output.get("content")
-    return _translate_content(content)
 
 
-def _extract_user_text(messages: list[Any]) -> str | None:
-    """Pull the latest human-message text from a LangGraph ``messages`` list.
-
-    Mirrors the recognition logic of ``_record_from_user_input`` so the
-    smart-fetch policy sees the same text that the adapter ingests as a
-    ``user_message``.
-    """
-    if not messages:
-        return None
-    last = messages[-1]
-    if isinstance(last, HumanMessage):
-        return _translate_content(last.content)
-    if isinstance(last, tuple) and len(last) == 2 and last[0] == "human":
-        return _translate_content(last[1])
-    if isinstance(last, dict):
-        role = last.get("role") or last.get("type")
-        if role in ("user", "human"):
-            return _translate_content(last.get("content"))
-    return None
 
 
 def _has_pending_tool_calls(output: Any) -> bool:
@@ -2692,16 +2362,26 @@ def _tool_output_text(output: Any) -> str:
     return text[:_TOOL_OUTPUT_MAX_CHARS]
 
 
+# The run-config key stream() stamps the turn's connection key under, so tools
+# find the turn's connection.
+_CONN_KEY = "agentic_conn"
+
+
 class _TurnBatch:
     """One stream() turn's records, ingested once by whoever flushes first."""
 
-    __slots__ = ("session_id", "owner", "handler", "records", "flushed", "sent")
+    __slots__ = ("session_id", "owner", "conn", "handler", "records", "flushed", "sent")
 
     def __init__(
-        self, session_id: str, owner: str | None, handler: _ToolCaptureHandler
+        self,
+        session_id: str,
+        owner: str,
+        conn: Connection,
+        handler: _ToolCaptureHandler,
     ) -> None:
         self.session_id = session_id
         self.owner = owner
+        self.conn = conn
         self.handler = handler
         self.records: list[Record] = []
         self.flushed = False
@@ -2718,9 +2398,8 @@ class _ToolCaptureHandler(BaseCallbackHandler):
     events (``on_tool_start`` / ``on_tool_end`` / ``on_error``).
 
     Each handler is bound to one stream() call and captures that turn's
-    ``interaction_id`` directly — reading ``adapter._current_interaction_id``
-    here would race when two stream() calls on the same session or different
-    sessions overlap.
+    ``interaction_id`` directly, so overlapping stream() calls never mix
+    their records.
     """
 
     def __init__(

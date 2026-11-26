@@ -10,6 +10,8 @@
 
 > **Superseded: session close.** This LLD predates the decision that sessions are never explicitly closed. Wherever it says `close()` POSTs `close_session`, the shipped behaviour is local cleanup only (drain pending deliveries, release connections) with no Beacon call, and the lifecycle also includes `add_participants`. See `docs/Design.md` for the current contract.
 
+> **Superseded: construction and connections.** Wherever this LLD has the caller build a `SessionManager` and inject it with `session_manager=`, accept `pickle_path=` (XOR with `graph=`), expose a `mode` property, or pick sync vs async to match the injected manager, the shipped adapter differs: `graph=` is required; the adapter builds its own clients and one `AsyncSessionManager` per `(session_id, owner, connection)`; the adapter holds **no credentials** (no `owner_id` / `auth` / `api_key` / `base_url` / `user_participant_id` kwargs; `CDP_TOKEN` / `CDP_BASE_URL` are not read). Every Beacon call (`run` / `stream` / `ingest`) takes a required `auth=` (`UserContextAuth`, or `ContextAuth` / `ApiKeyAuth` with `aid=` / `xid=`) and runs on that auth's own connection (`agentic_context._connections.AdapterConnections`, shared by every adapter, over `UserConnections` — one shared cookie-free `httpx.AsyncClient`, an owner-tagged view per auth, clients `attach`ed for token refresh). The owner is `auth.user_id` or `auth.xid`. One session serves one owner (another owner raises `ValueError` until `end_session(session_id)`); `release(auth)` closes one auth's connection and is final for that object; `ingest` / `close` are async, and `close()` flushes unfinished turns, then closes every connection. See `docs/Design.md` §4.3 and `docs/ADVANCED.md` §2.
+
 > **Superseded: streaming ingest.** Wherever this LLD gates `_ToolCaptureHandler` on a tool/error hook being set, ingests `user_message` before the graph runs, or ingests tool records fire-and-forget via `_safe_ingest`, the shipped behaviour differs: the handler is always registered, every record of a turn (including an error `tool_result` when a tool raises) is ingested as one batch — one `/entries` POST per turn — when the turn ends, raises, or is closed early, and `close()` / `end_session()` flush any unfinished turn. See `docs/Design.md` §4.6 and §4.8.
 
 ---
@@ -694,9 +696,10 @@ The whole adapter lives in one file: `LangGraphAdapter` plus three module-level 
 LangGraphAdapter(
     agent_id: str,
     *,
-    session_manager: SessionManager | AsyncSessionManager,    # NEW — required
-    graph: Any | None = None,
-    pickle_path: str | Path | None = None,
+    graph: Any,                                               # required
+    # no credentials and no owner; every Beacon call takes auth=
+    # (also: reasoning_classifier, dataspace, owner_type, context_* knobs,
+    #  ingestion_callbacks, agent_participant_variable)
     on_session_start: Callable[[str], None] | None = None,
     on_session_end:   Callable[[str], None] | None = None,
     on_turn_start:    Callable[[TurnEvent], None] | None = None,
@@ -706,7 +709,7 @@ LangGraphAdapter(
 )
 ```
 
-**Adapter is the public facade. Adapter holds a `SessionManager` reference.** Application code calls methods on the adapter; the adapter delegates to the manager. The adapter imports `SessionManager` / `AsyncSessionManager` types from `agentic_context.session` (type-coupled, not implementation-coupled — adapter never reads Beacon paths or wire format). The manager is constructed by the caller and injected; the adapter never owns its lifecycle.
+**Adapter is the public facade, and owns its managers.** Application code calls methods on the adapter; the adapter delegates to one `AsyncSessionManager` per `(session_id, owner, connection)`, which it builds lazily (the adapter never reads Beacon paths or wire format). See the superseded note at the top for per-call connections.
 
 **Public adapter surface (what application code calls):**
 
@@ -714,31 +717,26 @@ LangGraphAdapter(
 # Read framework state into standardized records (no I/O to Beacon yet)
 adapter.snapshot(session_id) -> list[Record]
 
-# POST records through the manager (sync). Lazy-creates lifecycle on first call.
-adapter.ingest(records: list[Record]) -> None
+# Schedule records on the session's manager. Lazy-creates lifecycle on first call.
+# auth= is required; it fills in the owner as the user_message participant.
+await adapter.ingest(records: list[Record], *, owner_id=None, auth=None) -> None
 
 # Drive the framework, yield records per turn, internally call mgr.ingest each turn.
-adapter.stream(inputs, session_id) -> AsyncIterator[Record]      # async only
+adapter.stream(inputs, session_id, *, auth=auth) -> AsyncIterator[Record]      # async only
 
-# Close the Beacon session via the manager. Idempotent.
-adapter.close() -> None              # sync, when paired with SessionManager
-await adapter.close()                # async, when paired with AsyncSessionManager
+# Local cleanup: flush unfinished turns, close every connection. Idempotent.
+await adapter.close()
+await adapter.end_session(session_id)   # drop one session; frees its id
+await adapter.release(auth)             # close one auth's connection (final)
 ```
 
-`adapter.ingest()` and `adapter.close()` are thin delegations: `def ingest(self, records): self._mgr.ingest(records)`, `def close(self): self._mgr.close()`. They exist so application code never touches the manager directly — the layering rule **application → adapter → manager → client** is enforced by the public surface.
+`adapter.ingest()` and `adapter.close()` are thin delegations: `ingest(records, auth=)` resolves the auth's `(session, owner, connection)` manager and calls its `ingest(records)`; `close()` closes every manager and connection. They exist so application code never touches the manager directly — the layering rule **application → adapter → manager → client** is enforced by the public surface.
 
-**Sync vs async pairing.**
-- End-of-session drain (sync): pair `SessionManager` with the adapter; application calls `adapter.ingest(adapter.snapshot(sid))` then `adapter.close()`.
-- Per-turn streaming (async): pair `AsyncSessionManager` with the adapter; application iterates `async for r in adapter.stream(...)` and awaits `adapter.close()`.
-- Mismatched pairings are caller errors; the adapter does not enforce the pairing, but the type-mismatch surfaces immediately on the first `adapter.ingest(...)` (sync method calling async manager, or vice versa).
+**Delivery patterns.**
+- End-of-session drain: `await adapter.ingest(adapter.snapshot(sid), auth=auth)` then `await adapter.close()`.
+- Per-turn streaming: `async for r in adapter.stream(..., auth=auth)`, then `await adapter.close()`.
 
 **Per-adapter translation boundary.** This adapter is the only place that knows LangGraph's session shape and message types. See §3.2.2 for the full translation table that standardizes LangGraph (and Claude SDK / Google ADK in parallel) into the `Record` schema the middleware consumes.
-
-**XOR enforcement.** Exactly one of `graph` / `pickle_path` must be set. Both → `ValueError`. Neither → `ValueError`. The XOR is checked first thing in `__init__`.
-
-**Why XOR.** A live graph can serve both `snapshot()` (via `graph.get_state(cfg)`) and `stream()` (via `astream_events`). A pickle file can only serve `snapshot()` — there's no graph to drive. Allowing both at once would create ambiguity (which source wins for `snapshot`?).
-
-**`mode` property.** Returns `"stream"` if `graph` was supplied, else `"snapshot"`. Reflects construction, not capability — `graph=` adapters can also serve `snapshot()` from the live graph.
 
 **`capabilities`.** Always `Capabilities(working=True, persistent=False)`. Class-level constant. The adapter never reads from `BaseStore`, only from the messages list, so persistent is always false.
 
@@ -1119,13 +1117,7 @@ The two public methods become much shorter and easier to skim. The translation w
 
 ```python
 def snapshot(self, session_id: str) -> list[Record]:
-    if self._graph is not None:
-        cfg = _translate_session_id(session_id)
-        state = self._graph.get_state(cfg)
-    else:
-        assert self._pickle_path is not None
-        with self._pickle_path.open("rb") as f:
-            state = pickle.load(f)
+    state = self._graph.get_state(_translate_session_id(session_id))
 
     messages = (state.values or {}).get("messages", []) or []
     return [
@@ -1200,35 +1192,27 @@ async def stream(self, inputs: Any, session_id: str) -> AsyncIterator[Record]:
 ```mermaid
 flowchart TD
     Start(["snapshot(session_id)<br/>━━━ sync ━━━"])
-    HasGraph{graph is not None?}
     GetState["state = graph.get_state(cfg)<br/>cfg = configurable.thread_id = sid"]
-    LoadPickle["state = pickle.load(file)<br/>(SECURITY: trust caller-written file)"]
     Walk["for idx, msg in state.values&#91;'messages'&#93;"]
     Build["Record<br/>━━━━━━━━━━━<br/>event_id = msg.id or msg-{sid}-{idx}<br/>participant_id = msg.type<br/>content = str(msg.content)<br/>timestamp = _resolve_created_at"]
     Return(["list&#91;Record&#93;<br/>chronological"])
 
-    Start --> HasGraph
-    HasGraph -->|"graph= mode"| GetState
-    HasGraph -->|"pickle_path= mode"| LoadPickle
+    Start --> GetState
     GetState --> Walk
-    LoadPickle --> Walk
     Walk --> Build
     Build --> Walk
     Build --> Return
 
     classDef syncCode fill:#dbeafe,stroke:#1e40af,color:#000
     classDef syncData fill:#fef3c7,stroke:#b45309,color:#000
-    class Start,HasGraph,GetState,LoadPickle,Walk,Build syncCode
+    class Start,GetState,Walk,Build syncCode
     class Return syncData
 ```
 
-The whole call is synchronous — `snapshot()` is a regular `def`, `graph.get_state` is sync, `pickle.load` is sync. This pairs with the sync `SessionManager` for the end-of-session drain pattern: the application calls `adapter.snapshot(sid)`, hands the result to `adapter.ingest(records)` (which delegates to `mgr.ingest`), then calls `adapter.close()` (which delegates to `mgr.close()`). Manager and adapter never exchange `ContextSource` references.
+The whole call is synchronous — `snapshot()` is a regular `def`, `graph.get_state` is sync. For the end-of-session drain the application calls `adapter.snapshot(sid)`, hands the result to `await adapter.ingest(records, ...)` (which delegates to that session's manager), then `await adapter.close()`. Manager and adapter never exchange `ContextSource` references.
 
 **Read path.**
-- `graph=` mode: `cfg = {"configurable": {"thread_id": session_id}}`, `state = self._graph.get_state(cfg)`.
-- `pickle_path=` mode: `state = pickle.load(open(self._pickle_path, "rb"))`.
-
-> **Security note.** `pickle.load` executes arbitrary code if the file is hostile. The adapter trusts the caller to have written the file themselves. The constraint is enforced by convention, not code.
+- `cfg = {"configurable": {"thread_id": session_id}}`, `state = self._graph.get_state(cfg)` (the graph needs a checkpointer).
 
 **Walk.** `messages = state.values.get("messages", []) or []`. The adapter relies on LangGraph's `add_messages` reducer guaranteeing chain order (append-only); chronological order falls out for free.
 
@@ -1236,13 +1220,7 @@ The whole call is synchronous — `snapshot()` is a regular `def`, `graph.get_st
 
 ```python
 def snapshot(self, session_id: str) -> list[Record]:
-    if self._graph is not None:
-        cfg = _translate_session_id(session_id)
-        state = self._graph.get_state(cfg)
-    else:
-        assert self._pickle_path is not None
-        with self._pickle_path.open("rb") as f:
-            state = pickle.load(f)
+    state = self._graph.get_state(_translate_session_id(session_id))
 
     messages = (state.values or {}).get("messages", []) or []
     interaction_id = f"turn-{session_id}-snapshot"
@@ -1272,7 +1250,7 @@ Fallback `event_id` is deterministic across re-reads (`f"msg-{session_id}-{idx}"
 
 #### 3.2.4 `stream(inputs, session_id)` — the streaming surface
 
-Async generator. Available only when constructed with `graph=`; on `pickle_path=` it raises `ValueError("stream() requires graph=...")`.
+Async generator. `stream(inputs, session_id, *, owner_id=None, auth=None)` — `auth=` is required and runs the turn on that auth's connection (owner = `auth.user_id` or `xid`).
 
 > **Today vs planned.** Today's `stream()` uses v3's high-level `stream.messages` iterator (one agent utterance per turn) and emits two records per turn: a `user_message` from `inputs` + an `agent_response` from the framework. §11 plans the full extension — switch to lower-level `async for event in stream` to capture reasoning, and have `_ToolCaptureHandler` ingest tool records — for the full five-record-per-turn shape.
 
@@ -1532,76 +1510,25 @@ The adapter package depends on `agentic_context` (core) and `langchain_core` / `
 
 ## 4. End-to-end flows
 
-### 4.1 Snapshot — serialized state (cross-process)
+### 4.1 Snapshot — live graph
 
-```mermaid
-sequenceDiagram
-    participant Agent as Agent process
-    participant Disk as ses-123.pkl
-    participant App as Application
-    participant Adapter as LangGraphAdapter<br/>(pickle_path=)
-    participant Mgr as SessionManager
-    participant Client as IngestionClient<br/>(sync, requests)
-    participant Server as Beacon
-
-    Note over Agent,Disk: ━━━ writer side (any time before ship) ━━━
-    Agent->>Disk: serialize(graph.get_state(cfg))
-    Note over Agent,Disk: agent process can exit
-
-    Note over App,Server: ━━━ application side (sync, end-of-session drain) ━━━
-    App->>Client: with IngestionClient(base_url, api_key) as client
-    App->>Mgr: SessionManager(client, agent_id, owner_id, session_id=sid)
-    App->>Adapter: LangGraphAdapter(pickle_path=..., session_manager=mgr, agent_id=bot)
-
-    Note over App: application drives the drain explicitly
-    App->>Adapter: records = adapter.snapshot(sid)
-    Adapter->>Disk: load(file)
-    Disk-->>Adapter: StateSnapshot
-    Adapter-->>App: list[Record] (chronological)
-
-    App->>Adapter: adapter.ingest(records)
-    Adapter->>Mgr: mgr.ingest(records) (delegation)
-    Mgr->>Mgr: _ensure_lifecycle() (first call)
-    Mgr->>Client: create_conversation(...)
-    Client->>Server: POST /conversations
-    Server-->>Client: ack
-    Mgr->>Client: create_session(...)
-    Client->>Server: POST /sessions
-    Server-->>Client: ack
-    Mgr->>Mgr: _to_beacon_entries(records)
-    Mgr->>Client: add_entries(...)
-    Client->>Server: POST /entries<br/>(Beacon entry shape)
-    Server-->>Client: {accepted: N, rejected: 0}
-
-    App->>Adapter: adapter.close()
-    Adapter->>Mgr: mgr.close() (delegation, no adapter ref)
-    Mgr->>Client: close_session(...)
-    Client->>Server: POST /sessions/close
-    Server-->>Client: ack
-```
-
-Two processes, four synchronous POSTs (lifecycle in order). The application drives the drain — `adapter.snapshot()` returns records, `adapter.ingest(records)` POSTs them, `adapter.close()` does local cleanup only (see the superseded note at the top). The manager never reaches back into the adapter. `event_id` is not sent (Beacon assigns entry ids), so re-shipping the same file writes duplicate entries.
-
-### 4.2 Snapshot — live graph (in-process)
-
-Same shape as 4.1, except `adapter.snapshot(sid)` calls `graph.get_state(cfg)` directly instead of loading serialized state from disk. No file I/O, no security caveat. Same caller pattern (`adapter.snapshot` → `adapter.ingest` → `adapter.close`), same four POSTs.
+`adapter.snapshot(sid)` calls `graph.get_state(cfg)` and returns the records (a pure read, no I/O to Beacon). The application then calls `await adapter.ingest(records, auth=auth)`, which schedules them on that `(session, owner, connection)` manager — four POSTs (`create_conversation`, `create_session`, `add_participants`, `add_entries`) — and `await adapter.close()` drains and does local cleanup only. `event_id` is not sent (Beacon assigns entry ids), so re-running the snapshot writes duplicate entries. (An earlier design also loaded a pickled `StateSnapshot` from disk; that path was removed.)
 
 ### 4.3 Streaming — per turn
 
 ```mermaid
 sequenceDiagram
     participant App as Application<br/>(async)
-    participant Adapter as LangGraphAdapter<br/>(graph=)
-    participant Mgr as AsyncSessionManager
+    participant Adapter as LangGraphAdapter
+    participant Mgr as AsyncSessionManager<br/>(session, owner, connection)
     participant Client as AsyncIngestionClient<br/>(async, httpx)
     participant Graph as graph.astream_events&#40;v3&#41;
     participant Server as Beacon
 
     Note over App,Server: ━━━ async path, in-process, per-turn streaming ━━━
-    App->>Client: async with AsyncIngestionClient(...) as client
-    App->>Mgr: AsyncSessionManager(client, agent_id, owner_id)
-    App->>Adapter: LangGraphAdapter(graph=g, session_manager=mgr, agent_id=bot)
-    App->>Adapter: async for r in adapter.stream(inputs, sid)
+    App->>Adapter: async with LangGraphAdapter(graph=g, agent_id=bot, ...)
+    App->>Adapter: async for r in adapter.stream(inputs, sid, auth=user_auth)
+    Adapter->>Mgr: get or build the manager (owns the AsyncIngestionClient)
     Adapter->>Graph: await astream_events(inputs, cfg, version=v3)
     loop one iteration per turn
         Graph-->>Adapter: aggregated message
@@ -1701,11 +1628,10 @@ class MyFrameworkAdapter:
         self,
         agent_id: str,
         *,
-        session_manager: SessionManager | AsyncSessionManager,
         handle: Any,
+        # optional default-connection credentials; the adapter builds its managers
     ) -> None:
         self.agent_id = agent_id
-        self._mgr = session_manager
         self._handle = handle
 
     def snapshot(self, session_id: str) -> list[Record]:
@@ -1832,8 +1758,8 @@ class FrameworkAdapter:
         self,
         agent_id: str,
         *,
-        session_manager: SessionManager | AsyncSessionManager,
-        # framework-specific kwargs (graph=, pickle_path=, client=, ...)
+        # no credentials: every Beacon call takes a per-call auth=
+        # framework-specific kwargs (graph=, client=, ...)
     ) -> None: ...
 
     # ─── data plane ───────────────────────────────────────────────────────
@@ -1852,18 +1778,18 @@ class FrameworkAdapter:
     # caller-driven fire methods.
 ```
 
-Sync vs async on `ingest` / `close` matches the kind of `SessionManager` injected. An adapter typically picks one (e.g., LangGraph today is sync `ingest` + sync `close` for the snapshot path, async `stream` for per-turn).
+The shipped adapters build their own managers (one per `(session_id, owner, connection)`) and take a required per-call `auth=` on every Beacon call (no constructor credentials); LangGraph's `ingest` / `close` are async.
 
 ### 10.2 Method-by-method responsibilities
 
-#### `__init__(agent_id, *, session_manager, ...)`
+#### `__init__(agent_id, *, ...)`
 
 | Responsibility | Yes/No |
 |---|---|
 | Store `agent_id` for record stamping | yes |
-| Store `session_manager` reference for delegation | yes |
-| Validate framework-specific kwargs (XOR, file existence, etc.) | yes |
-| Construct or open the manager | **no — caller injects it** |
+| Store default-connection credentials (managers are built lazily per session/owner/connection) | yes |
+| Validate framework-specific kwargs | yes |
+| Construct or open a manager | **no — lazily, on the first call for a session** |
 | Construct or open the framework handle (graph, client) | varies — adapter takes a handle, not a constructor |
 | Call any Beacon endpoint | **no — no I/O at construction** |
 | Register hooks via `cfg["callbacks"]` (LangGraph specific) | only on `stream()` invocation, not in `__init__` |
@@ -1905,7 +1831,7 @@ Hands a batch of records to the manager for delivery to Beacon. Pure delegation.
 
 **Why it exists as an adapter method, not a direct manager call:** the layering rule. Application code calls `adapter.ingest(...)`, which delegates to the manager. The application never touches the manager directly. This is what keeps `application → adapter → manager → client` strict.
 
-**Sync vs async:** `def ingest` for sync managers; `async def ingest` for async managers. The adapter picks one to match the injected manager.
+**Sync vs async:** LangGraph's `ingest` is `async def` (it schedules on an `AsyncSessionManager`).
 
 #### `stream(inputs, session_id) -> AsyncIterator[Record]`
 
@@ -1968,8 +1894,7 @@ Things adapters MAY add but are not required to. None of these affect SDK correc
 |---|---|
 | `on_session_start` / `on_session_end` / `on_turn_start` hooks | Observability, logging, metrics. All six hooks auto-fire from inside the adapter at well-defined moments — `on_session_end` fires inside `close()` after the Beacon close completes. |
 | `on_tool_start` / `on_tool_end` / `on_error` hooks | Tool-call tracing |
-| `mode` property | Reflects construction (e.g., LangGraph's `"stream"` vs `"snapshot"`) |
-| Custom constructor kwargs (`graph=`, `pickle_path=`, framework-specific clients) | Whatever the framework needs |
+| Custom constructor kwargs (`graph=`, framework-specific clients) | Whatever the framework needs |
 | `__enter__` / `__exit__` for context-manager style | If the adapter wants to enforce `close()` via `with` |
 
 > **Historical note:** an earlier draft exposed `session_ended(sid)` as a separate caller-driven method that fired the `on_session_end` hook in-process without touching Beacon. That created a confusing public surface where readers conflated `session_ended()` with `close()`. The hook fire was folded into `close()` so the public surface collapsed to one obvious endpoint. If a caller wants to fire the `on_session_end` hook *without* closing Beacon (e.g., logging an abandoned session that may be resumed), they can call their hook callable directly — no SDK method is provided for it.
@@ -2002,8 +1927,8 @@ For comparison when authoring a new adapter:
 
 | Method | LangGraph adapter implementation |
 |---|---|
-| `__init__` | Validates `graph` / `pickle_path` XOR; stores manager + hooks |
-| `snapshot(sid)` | `graph.get_state({"configurable": {"thread_id": sid}})` (or `pickle.load`); walks `state.values["messages"]`; emits one `Record` per message |
+| `__init__` | Requires `graph`; stores default-connection credentials + hooks |
+| `snapshot(sid)` | `graph.get_state({"configurable": {"thread_id": sid}})`; walks `state.values["messages"]`; emits one `Record` per message |
 | `ingest(records)` | `self._mgr.ingest(records)` |
 | `stream(inputs, sid)` | `await graph.astream_events(inputs, cfg, version="v3")`; one record per `stream.messages` turn; `await self._mgr.ingest([record])` per turn; yields the record |
 | `close()` | `self._mgr.close()` then `_safe_call(self._on_session_end, sid)` |
@@ -2459,7 +2384,7 @@ When implementing, verify in this order:
 
 **Cross-turn isolation:**
 1. Run two turns in one session.
-2. Confirm turn 1's records share `interactionId="turn-{sid}-0"`, turn 2's share `interactionId="turn-{sid}-1"`. No cross-turn mixing.
+2. Confirm each turn's records share one `interactionId="turn-{sid}-<uuid>"`, different from the other turn's. No cross-turn mixing.
 
 ### 11.10 Implementation order
 

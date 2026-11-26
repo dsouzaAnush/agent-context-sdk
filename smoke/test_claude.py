@@ -31,7 +31,7 @@ import pytest
 
 from harness import (
     AGENT_ID, OWNER_ID, SYSTEM_PROMPT, TOOL_DESCRIPTION, TOOL_NAME, TURNS,
-    Capture, FakeAuth, LiveConfig, LiveContract, MockBeacon,
+    Capture, fake_auth, LiveConfig, LiveContract, MockBeacon,
     RecordingPassThrough, SmokeContract, lookup_order, new_session_id, read_back,
     script_next,
 )
@@ -64,14 +64,16 @@ def smoke_mcp_server() -> Any:
     return create_sdk_mcp_server(SERVER_NAME, tools=[lookup_order_tool])
 
 
-def build_options(adapter: ClaudeAdapter, sid: str, **extra: Any) -> ClaudeAgentOptions:
+def build_options(
+    adapter: ClaudeAdapter, sid: str, *, auth: Any, **extra: Any,
+) -> ClaudeAgentOptions:
     base = ClaudeAgentOptions(
         system_prompt=SYSTEM_PROMPT,
         mcp_servers={SERVER_NAME: smoke_mcp_server()},
         allowed_tools=[WIRE_TOOL_NAME],
         **extra,
     )
-    return adapter.apply_to(base, session_id=sid)
+    return adapter.apply_to(base, session_id=sid, auth=auth)
 
 
 async def drive(adapter: ClaudeAdapter, client: ClaudeSDKClient, capture: Capture, timeout: float) -> None:
@@ -302,9 +304,9 @@ async def run_fake_cli(capture: Capture, auth: Any, timeout: float) -> None:
     """Both tiers: the real SDK, hooks and adapter against the fake CLI."""
     with tempfile.TemporaryDirectory(prefix="smoke-claude-") as tmp:
         transport = FakeCLITransport(Path(tmp))
-        adapter = ClaudeAdapter(capture.agent_id, owner_id=capture.owner_id, auth=auth)
+        adapter = ClaudeAdapter(capture.agent_id)
         client = ClaudeSDKClient(
-            build_options(adapter, capture.session_id), transport=transport,
+            build_options(adapter, capture.session_id, auth=auth), transport=transport,
         )
         await drive(adapter, client, capture, timeout)
         if transport.errors:
@@ -321,7 +323,7 @@ async def run_fake_cli(capture: Capture, auth: Any, timeout: float) -> None:
 def offline_capture() -> Capture:
     capture = Capture("claude", new_session_id("claude"), OWNER_ID, AGENT_ID)
     with MockBeacon(capture):
-        asyncio.run(run_fake_cli(capture, FakeAuth(), OFFLINE_TURN_TIMEOUT))
+        asyncio.run(run_fake_cli(capture, fake_auth(), OFFLINE_TURN_TIMEOUT))
     return capture
 
 

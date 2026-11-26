@@ -10,7 +10,8 @@ What this shows:
      mid-turn when it needs deeper memory.
   3. Each user turn ingests one `user_message` + one `agent_response` (plus
      any tool records) to Beacon over `AsyncSessionManager`.
-  4. `/quit` or Ctrl-D closes the adapter, which drains pending async POSTs.
+  4. `/quit` or Ctrl-D releases the auth and closes the adapter, which drains
+     pending async POSTs.
      The next run with the same `--owner-id` picks up where we left off.
 
 Config:
@@ -25,11 +26,15 @@ Auth (``--auth``):
   model the basic demo uses. First run opens a browser; the refresh token is
   cached at ``~/.cache/agentic_context_demos/refresh_token.json`` (shared across
   all example demos so one login works for every one). The signed-in user's
-  ``005…`` becomes the default owner id, so ``--owner-id`` is optional.
+  ``005…`` is the owner id (``--owner-id``, if set, must equal it exactly).
 
   ``ent`` — service-account JWT bearer via :class:`ContextAuth`. No browser;
   needs ``SF_PRIVATE_KEY_PATH`` + ``SF_SUBJECT``, and an owner id from
-  ``--owner-id`` or ``$BEACON_OWNER_ID`` (ContextAuth has no signed-in user).
+  ``--xid`` / ``--owner-id`` or ``$BEACON_OWNER_ID``, sent as the ContextAuth's ``xid``
+  (its owner; ``aid`` is ``$BEACON_AGENT_ID``).
+
+  Either way the adapter takes no credentials: the auth goes per call
+  (``stream(..., auth=)``), is released when you quit, and the adapter closes.
 
 Output:
 
@@ -233,8 +238,9 @@ def _build_graph(model_with_tools, tools):
 #   ╔═ 🔧 TOOL CALL #2 · get_context_pack  tool frame (magenta); wire calls
 #   ║  ▶ #9 POST …  /  ◀ #9 404 · 210 ms   made while it is open sit inside
 #   ╚═ ✖ FAILED · 0.4 s · not_ready …
-#   ┏━ 🤖 AGENT ━━━━━━━━━━━━━━━━━━━━━━━     agent box (green)
+#   ▶ #10 POST …/entries  ◀ #10 2xx        the turn's ingest calls
 #   🔧 this turn: get_context_pack(…) ✖    footer
+#   ┏━ 🤖 AGENT ━━━━━━━━━━━━━━━━━━━━━━━     agent box (green), always last
 #
 # Every Beacon request/response is printed in full (numbered ▶/◀ so a late
 # background response can be matched to its request). All output goes
@@ -277,6 +283,10 @@ _spinner_on = False
 _open_tools: dict[str, tuple[int, str, str, float]] = {}
 _tool_seq = itertools.count(1)
 _wire_seq = itertools.count(1)
+# In-flight Beacon calls and the time of the last one's request/response, so a
+# turn can wait for its background ingest POSTs before showing the AGENT box.
+_wire_inflight = 0
+_wire_last = 0.0
 _turn_tools: list[str] = []  # footer entries for the current turn
 
 
@@ -482,7 +492,10 @@ def _kv_line(label: str, value) -> str:
 
 def _log_request(method: str, url: str, path: str, headers: dict,
                  params=None, body=None) -> tuple[int, float]:
+    global _wire_inflight, _wire_last
     n = next(_wire_seq)
+    _wire_inflight += 1
+    _wire_last = time.monotonic()
     label = _wire_label(path, body)
     lines = [
         "",
@@ -499,6 +512,9 @@ def _log_request(method: str, url: str, path: str, headers: dict,
 
 
 def _log_response(n: int, t0: float, resp=None, error: Exception | None = None) -> None:
+    global _wire_inflight, _wire_last
+    _wire_inflight = max(0, _wire_inflight - 1)
+    _wire_last = time.monotonic()
     ms = int((time.monotonic() - t0) * 1000)
     if error is None:
         _emit(_color(f"◀ #{n} 2xx · {ms} ms", "ok"), _indent(_pretty(resp)))
@@ -644,6 +660,24 @@ def _on_adapter_error(ev) -> None:
     _emit(_color(f"✖ {where} error: {type(ev.exception).__name__}: {ev.exception}", "err"))
 
 
+async def _wire_settle(quiet: float = 0.3, timeout: float = 10.0) -> None:
+    """Wait until no Beacon call is in flight and the wire has been quiet for
+    ``quiet`` seconds (capped at ``timeout``), so a turn's background ingest
+    POSTs are printed before the AGENT box.
+
+    Quiet is measured from the later of the last wire activity and this
+    call: the ingest task starts just after the turn ends, so an old idle
+    gap from earlier in the turn must not count.
+    """
+    start = time.monotonic()
+    deadline = start + timeout
+    while time.monotonic() < deadline:
+        idle_since = max(_wire_last, start)
+        if _wire_inflight == 0 and time.monotonic() - idle_since >= quiet:
+            return
+        await asyncio.sleep(0.05)
+
+
 def _close_leftover_tools() -> None:
     for key in list(_open_tools):
         _close_tool(key, False, "no result (tool raised)")
@@ -720,15 +754,23 @@ async def run_interactive(
 
     if auth_mode == "ent":
         if owner_id is None:
-            sys.exit("--auth ent needs --owner-id or $BEACON_OWNER_ID "
-                     "(ContextAuth has no signed-in user to default to)")
+            sys.exit("--auth ent needs an xid: pass --xid <end user id> (same as "
+                     "--owner-id), or set BEACON_XID (or BEACON_OWNER_ID) in "
+                     "examples/ace_agent.env. ContextAuth has no "
+                     "signed-in user to default to; the xid is the owner.")
+        # aid = the registered agent, xid = the owner (ContextAuth's owner).
         auth = build_auth_service_account(agent_id, owner_id)
-        print(f"[auth] ContextAuth service account (owner_id={owner_id})")
+        print(f"[auth] ContextAuth service account (owner_id = xid = {owner_id})")
     else:
         auth = build_auth(agent_id)
-        if owner_id is None:
-            owner_id = auth.user_id
+        # A signed-in user's turns are always owned by that user.
+        if owner_id is not None and owner_id != auth.user_id:
+            sys.exit(f"--auth emp: owner_id={owner_id} is not the signed-in user "
+                     f"{auth.user_id}; unset --owner-id/$BEACON_OWNER_ID or use --auth ent")
+        owner_id = auth.user_id
         print(f"[auth] signed in as {auth.user_id} (owner_id={owner_id})")
+    # The adapter takes no credentials: the auth (UserContextAuth or
+    # ContextAuth) goes on every call as stream(..., auth=).
 
     llm_kwargs = {}
     if os.environ.get("ANTHROPIC_BASE_URL"):
@@ -759,8 +801,6 @@ async def run_interactive(
         # + get_context_pack), so they're bound to the model before compiling.
         graph=lambda tools: _build_graph(llm.bind_tools(tools), tools),
         agent_id=agent_id,
-        owner_id=owner_id,
-        auth=auth,
         # Draw tool-call frames. The adapter ingests tool_call / tool_result
         # records with the rest of the turn whether or not these are set.
         on_tool_start=_on_tool_start,
@@ -793,13 +833,15 @@ async def run_interactive(
             _turn_tools.clear()
 
             spinner = asyncio.create_task(_spin())
+            # Agent replies are held and shown last, after the turn's tool
+            # footer and background ingest calls; kept in arrival order.
+            replies: list[str] = []
             try:
-                async for record in adapter.stream(inputs, session_id=session_id):
+                async for record in adapter.stream(inputs, session_id=session_id, auth=auth):
                     if record.event_type == "user_message":
                         continue  # already shown in the YOU box
                     if record.event_type == "agent_response":
-                        await _stop_spinner(spinner)
-                        _box(f"🤖 AGENT · {agent_id}", record.content or "", "agent")
+                        replies.append(record.content or "")
                     elif record.event_type == "agent_reasoning":
                         text = record.content or (record.variable or {}).get("OutputValueText", "")
                         if text:
@@ -810,11 +852,17 @@ async def run_interactive(
                 await _stop_spinner(spinner)
                 _emit(_color(f"✖ turn failed: {e!r}", "err"))
             finally:
-                await _stop_spinner(spinner)
                 _close_leftover_tools()
+                await _wire_settle()
+                await _stop_spinner(spinner)
                 if _turn_tools:
                     _emit(_color("🔧 tools this turn: " + " · ".join(_turn_tools), "tool"))
+                for reply in replies:
+                    _box(f"🤖 AGENT · {agent_id}", reply, "agent")
                 _emit("")
+        # The user is done: release their auth (final for this auth object).
+        # Leaving ``async with`` then closes the adapter (shutdown).
+        await adapter.release(auth)
 
     if VERBOSE:
         print("\nclosed. Re-run with the same --owner-id to be recognised.\n")
@@ -838,10 +886,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--owner-id",
-        default=os.environ.get("BEACON_OWNER_ID"),
-        help="Override owner id. Defaults to $BEACON_OWNER_ID, or when neither "
-             "is set, to the signed-in UserContextAuth user's 005… after login "
-             "(--auth emp only; --auth ent requires one).",
+        "--xid",
+        dest="owner_id",
+        default=os.environ.get("BEACON_XID") or os.environ.get("BEACON_OWNER_ID"),
+        help="Owner id; --xid is the same flag (with --auth ent it is sent as "
+             "the ContextAuth's xid, which is the owner). Defaults to "
+             "$BEACON_XID, else $BEACON_OWNER_ID (either can live in "
+             "examples/ace_agent.env). --auth ent requires one; --auth emp always uses "
+             "the signed-in user's 005… (a different value exits).",
     )
     parser.add_argument(
         "--session-id",

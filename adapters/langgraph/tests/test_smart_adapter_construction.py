@@ -2,174 +2,36 @@
 # All rights reserved.
 # For full license text, see the LICENSE.txt file
 
-"""Constructor validation for the self-driving (path-3) ``LangGraphAdapter``.
+"""Constructor validation for ``LangGraphAdapter``.
 
 These tests do not run the graph or hit the network — they pin down the
 shape of the public constructor contract:
 
-- All-in-one path: ``LangGraphAdapter(graph=..., agent_id=..., owner_id=...,
-  api_key=..., base_url=..., dataspace=...)`` succeeds and returns an
-  adapter that owns its clients (verified by exposing ``__aenter__``).
-- Mixing ``session_manager=`` with any connection parameter is a
-  configuration mistake -> ``ValueError``.
-- Missing one of the required connection parameters (``owner_id``,
-  ``api_key``, ``base_url``, ``agent_id``) -> ``ValueError``. ``dataspace``
-  is the one optional param and defaults to ``"default"``.
-- ``pickle_path=`` is forbidden in self-driving mode (no live graph to drive).
-- ``async with adapter:`` is a *self-driving* affordance — calling it on the
-  legacy manager-injected adapter raises ``RuntimeError`` so customers
-  don't accidentally double-own clients.
+- ``LangGraphAdapter(graph=..., agent_id=..., dataspace=...)`` succeeds and
+  holds no credentials (it exposes ``__aenter__``; connections open per call).
+- ``graph=`` and ``agent_id=`` are required -> ``ValueError``.
+- No credentials or owner on the constructor: ``owner_id``, ``auth``,
+  ``api_key``, ``base_url``, ``secret_server_url`` and the inline
+  ``ContextAuth`` fields -> ``TypeError``. Every Beacon call takes ``auth=``.
+- ``dataspace`` defaults to ``CDP_DATASPACE`` then ``"default"``.
 - ``context_mode`` → policy mapping lives in ``test_smart_adapter_context_mode``;
   ``resolve_policy`` (slugs, unknown slug, instance passthrough) in
   ``test_smart_adapter_policies``.
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
-from agentic_context import AsyncSessionManager
 from langgraph.graph import StateGraph
 
 from agentic_context_langgraph import LangGraphAdapter
 
 from .conftest import _build_graph
 
-BASE_URL = "https://beacon.example.com"
-
 
 def _conn_kwargs(**overrides):
-    """Default connection params for a self-driving adapter."""
-    base = {
-        "agent_id": "bot",
-        "owner_id": "user-1",
-        "api_key": "tok",
-        "base_url": BASE_URL,
-        "dataspace": "default",
-    }
+    base = {"agent_id": "bot", "dataspace": "default"}
     base.update(overrides)
     return base
-
-
-@pytest.mark.parametrize(
-    "env, drop, overrides",
-    [
-        ({}, (), {}),
-        # ``dataspace`` is the one optional connection param — should default.
-        ({}, ("dataspace",), {}),
-        # ``api_key``/``base_url``/``dataspace`` fall back to CDP_* envs when the
-        # kwargs are omitted, so 12-factor deployments don't have to thread
-        # os.environ themselves.
-        (
-            {"CDP_TOKEN": "env-tok", "CDP_BASE_URL": BASE_URL, "CDP_DATASPACE": "from-env"},
-            ("api_key", "base_url", "dataspace"),
-            {},
-        ),
-        # An explicit kwarg always wins over the corresponding env var.
-        (
-            {"CDP_TOKEN": "env-tok", "CDP_BASE_URL": "https://wrong-host"},
-            ("dataspace",),
-            {"api_key": "explicit-tok"},
-        ),
-    ],
-    ids=["all-required-kwargs", "dataspace-defaults", "env-var-fallback", "explicit-kwargs-win-over-env"],
-)
-def test_self_driving_construction_succeeds(
-    monkeypatch: pytest.MonkeyPatch, env, drop, overrides
-) -> None:
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    kwargs = _conn_kwargs(**overrides)
-    for k in drop:
-        kwargs.pop(k)
-    adapter = LangGraphAdapter(graph=_build_graph(), **kwargs)
-    assert adapter is not None
-    # Sanity: the self-driving path advertises the async-context-manager surface.
-    assert hasattr(adapter, "__aenter__") and hasattr(adapter, "__aexit__")
-
-
-@pytest.mark.parametrize(
-    "extra_kwargs",
-    [
-        {"api_key": "tok"},
-        {"owner_id": "user-1"},
-        {"base_url": BASE_URL},
-        {"dataspace": "default"},
-    ],
-    ids=["api_key", "owner_id", "base_url", "dataspace"],
-)
-def test_mixing_session_manager_and_connection_params_raises(extra_kwargs) -> None:
-    """``session_manager=`` is mutually exclusive with any connection param."""
-    mgr = MagicMock(spec=AsyncSessionManager)
-    with pytest.raises(ValueError):
-        LangGraphAdapter(
-            agent_id="bot",
-            session_manager=mgr,
-            graph=_build_graph(),
-            **extra_kwargs,
-        )
-
-
-@pytest.mark.parametrize(
-    "missing_key",
-    ["api_key"],
-)
-def test_self_driving_missing_required_param_raises(missing_key: str) -> None:
-    kwargs = _conn_kwargs()
-    kwargs.pop(missing_key)
-    with pytest.raises(ValueError):
-        LangGraphAdapter(graph=_build_graph(), **kwargs)
-
-
-def test_self_driving_without_owner_id_constructs_ok() -> None:
-    """owner_id is optional at construction — a multi-tenant server
-    supplies it per-turn via stream()/run(). Missing owner_id must NOT raise
-    here; the ValueError moves to _resolve_owner() at turn time."""
-    kwargs = _conn_kwargs()
-    kwargs.pop("owner_id")
-    adapter = LangGraphAdapter(graph=_build_graph(), **kwargs)
-    assert adapter._owner_id == ""
-
-
-def test_api_key_without_base_url_routes_to_secret_server(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """api_key + owner_id but NO base_url and NO raw creds → demo (ApiKeyAuth)
-    path. This used to raise for a missing base_url; the static-token
-    path now requires base_url alongside api_key, while api_key-only is the
-    secret-server demo path."""
-    from agentic_context import ApiKeyAuth
-
-    monkeypatch.delenv("CDP_BASE_URL", raising=False)
-    kwargs = _conn_kwargs()
-    kwargs.pop("base_url")
-    adapter = LangGraphAdapter(graph=_build_graph(), **kwargs)
-    assert isinstance(adapter._auth, ApiKeyAuth)
-
-
-def test_self_driving_with_pickle_path_raises(tmp_path) -> None:
-    """Self-driving mode requires a live graph; pickle_path makes no sense."""
-    pkl = tmp_path / "ses.pkl"
-    pkl.write_bytes(b"")  # never read — constructor should reject before load
-    with pytest.raises(ValueError):
-        LangGraphAdapter(pickle_path=pkl, **_conn_kwargs())
-
-
-async def test_async_with_on_manager_injected_adapter_raises() -> None:
-    """The adapter doesn't own clients in path 1, so __aenter__ must reject."""
-    mgr = MagicMock(spec=AsyncSessionManager)
-    adapter = LangGraphAdapter(
-        agent_id="bot", session_manager=mgr, graph=_build_graph()
-    )
-    with pytest.raises(RuntimeError):
-        async with adapter:
-            pass
-
-
-def _manager_injected(**kwargs):
-    return LangGraphAdapter(
-        session_manager=MagicMock(spec=AsyncSessionManager), graph=_build_graph(), **kwargs
-    )
 
 
 def _self_driving(**kwargs):
@@ -177,58 +39,51 @@ def _self_driving(**kwargs):
 
 
 @pytest.mark.parametrize(
-    "factory, kwargs",
+    "env, kwargs, dataspace",
     [
-        (_self_driving, {k: v for k, v in _conn_kwargs().items() if k != "agent_id"}),
-        (_manager_injected, {}),
+        ({}, _conn_kwargs(), "default"),
+        ({}, {"agent_id": "bot"}, "default"),
+        ({"CDP_DATASPACE": "from-env"}, {"agent_id": "bot"}, "from-env"),
+        ({"CDP_DATASPACE": "from-env"}, _conn_kwargs(dataspace="explicit"), "explicit"),
     ],
-    ids=["self-driving", "manager-injection"],
+    ids=["explicit-default", "dataspace-defaults", "dataspace-env", "explicit-wins-over-env"],
 )
-def test_missing_agent_id_raises_clear_error(factory, kwargs) -> None:
-    """agent_id has no env-var fallback — missing it must surface a clear message.
-    In manager-injection mode, agent_id is also required and must be flagged."""
+def test_construction_succeeds_without_credentials(
+    monkeypatch: pytest.MonkeyPatch, env, kwargs, dataspace
+) -> None:
+    monkeypatch.delenv("CDP_DATASPACE", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    adapter = _self_driving(**kwargs)
+    assert adapter._resolved_dataspace == dataspace
+    assert adapter._conns.users.live() == []  # nothing opened until a call
+    assert hasattr(adapter, "__aenter__") and hasattr(adapter, "__aexit__")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"owner_id": "o"},
+        {"auth": object()},
+        {"api_key": "tok"},
+        {"base_url": "https://beacon.example.com"},
+        {"secret_server_url": "https://secrets.internal"},
+        {"private_key": "k", "consumer_key": "c", "subject": "s", "login_url": "l"},
+    ],
+    ids=["owner_id", "auth", "api_key", "base_url", "secret-server-url", "inline-credentials"],
+)
+def test_constructor_takes_no_credentials_or_owner(kwargs) -> None:
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        _self_driving(**_conn_kwargs(), **kwargs)
+
+
+def test_missing_agent_id_raises_clear_error() -> None:
+    """agent_id has no env-var fallback — missing it must surface a clear message."""
     with pytest.raises(ValueError, match="agent_id"):
-        factory(**kwargs)
+        _self_driving(dataspace="default")
 
 
-@pytest.mark.parametrize(
-    "partial_creds",
-    [
-        # Each set provides 3 of 4 inline credentials; the 4th is missing.
-        {"private_key": "pk", "consumer_key": "ck", "subject": "s@example.com"},
-        {"private_key": "pk", "consumer_key": "ck", "login_url": "login.example.com"},
-        {"private_key": "pk", "subject": "s@example.com", "login_url": "login.example.com"},
-        {"consumer_key": "ck", "subject": "s@example.com", "login_url": "login.example.com"},
-    ],
-    ids=["missing_login_url", "missing_subject", "missing_consumer_key", "missing_private_key"],
-)
-def test_partial_inline_credentials_raise(partial_creds: dict) -> None:
-    """Inline ContextAuth creds are all-or-nothing — 3 of 4 must be rejected."""
-    # Use connection params consistent with self-driving mode. The missing
-    # api_key/base_url here means the four credential kwargs are the only
-    # auth source; partial provisioning must raise rather than silently
-    # fall through to the static-token branch.
-    with pytest.raises(ValueError, match="all-or-nothing"):
-        LangGraphAdapter(
-            graph=_build_graph(),
-            agent_id="bot",
-            owner_id="user-1",
-            **partial_creds,
-        )
-
-
-@pytest.mark.parametrize(
-    "kwargs, expected_tools",
-    [
-        (_conn_kwargs(), ["recall_customer_context", "get_context_pack"]),
-        (
-            {"agent_id": "bot", "session_manager": MagicMock(spec=AsyncSessionManager)},
-            [],
-        ),
-    ],
-    ids=["self-driving", "manager-injection"],
-)
-def test_graph_builder_receives_default_tools(kwargs, expected_tools) -> None:
+def test_graph_builder_receives_default_tools() -> None:
     """graph= may be a builder; it is called once with default_tools() and its
     return value becomes the driven graph."""
     compiled = _build_graph()
@@ -238,12 +93,11 @@ def test_graph_builder_receives_default_tools(kwargs, expected_tools) -> None:
         received.append(sdk_tools)
         return compiled
 
-    adapter = LangGraphAdapter(graph=build, **kwargs)
+    adapter = LangGraphAdapter(graph=build, **_conn_kwargs())
 
     assert len(received) == 1
-    assert [t.name for t in received[0]] == expected_tools
+    assert [t.name for t in received[0]] == ["recall_customer_context", "get_context_pack"]
     assert adapter._graph is compiled
-    assert adapter.mode == "stream"
 
 
 def test_compiled_graph_is_not_treated_as_builder() -> None:
@@ -252,50 +106,22 @@ def test_compiled_graph_is_not_treated_as_builder() -> None:
     assert adapter._graph is compiled
 
 
-@pytest.mark.parametrize(
-    "build, session_owner, turn_owner, expected",
-    [
-        (lambda: _self_driving(**_conn_kwargs()), None, None, "user-1"),
-        (lambda: _self_driving(**_conn_kwargs()), "per-turn-owner", None, "per-turn-owner"),
-        # The turn's own owner beats the shared session slot (which a concurrent
-        # turn for the same session under another owner may have overwritten).
-        (lambda: _self_driving(**_conn_kwargs()), "other-tenant", "turn-owner", "turn-owner"),
-        (
-            lambda: _self_driving(**_conn_kwargs(), user_participant_id="explicit"),
-            "x",
-            "turn-owner",
-            "explicit",
-        ),
-        (
-            lambda: LangGraphAdapter(
-                agent_id="bot",
-                session_manager=MagicMock(spec=AsyncSessionManager, owner_id="mgr-owner"),
-                graph=_build_graph(),
-            ),
-            None,
-            None,
-            "mgr-owner",
-        ),
-        (lambda: _manager_injected(agent_id="bot"), None, None, "user"),
-    ],
-    ids=[
-        "constructor-owner",
-        "session-owner",
-        "turn-owner-beats-session-slot",
-        "explicit-kwarg-wins",
-        "manager-owner",
-        "no-owner-fallback",
-    ],
-)
-def test_user_participant_defaults_to_resolved_owner(
-    build, session_owner, turn_owner, expected
-) -> None:
+@pytest.mark.parametrize(("turn_owner", "expected"), [("turn-owner", "turn-owner"), (None, None)])
+def test_user_record_participant_is_the_turns_owner(turn_owner, expected) -> None:
     """Beacon marks an entry role="owner" only when participantId == ownerId,
-    so user records default to the turn's resolved owner."""
-    adapter = build()
-    if session_owner is not None:
-        adapter._session_owner["ses-1"] = session_owner
-    assert adapter._user_participant_for("ses-1", turn_owner) == expected
+    so a turn's user record carries the turn's owner (none: ingest fills it)."""
+    adapter = _self_driving(**_conn_kwargs())
+    rec = adapter._record_from_user_input(
+        {"messages": [("human", "hi")]}, session_id="ses-1", idx=0,
+        interaction_id="turn-ses-1-0", owner=turn_owner,
+    )
+    assert rec is not None and rec.participant_id == expected
+
+
+def test_user_participant_id_is_not_an_option() -> None:
+    """The user participant is always the owner; there is no override."""
+    with pytest.raises(TypeError, match="user_participant_id"):
+        _self_driving(**_conn_kwargs(user_participant_id="explicit"))
 
 
 @pytest.mark.parametrize(
@@ -331,3 +157,8 @@ def test_callable_snapshot_wrapper_is_not_treated_as_builder() -> None:
     wrapper = _SnapshotOnly()
     adapter = LangGraphAdapter(graph=wrapper, **_conn_kwargs())
     assert adapter._graph is wrapper
+
+
+def test_graph_is_required() -> None:
+    with pytest.raises(ValueError, match="requires graph="):
+        LangGraphAdapter(**_conn_kwargs())

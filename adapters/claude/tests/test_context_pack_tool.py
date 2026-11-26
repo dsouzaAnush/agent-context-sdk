@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import importlib
 import json as _json
-import logging
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -43,29 +42,23 @@ pytestmark = pytest.mark.skipif(
 
 from agentic_context import CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_TIMEOUT_S
 from agentic_context_claude import ClaudeAdapter
+
+from ._auth import ctx_auth, signed_in  # noqa: F401, E402
 from agentic_context_claude import CONTEXT_PACK_INSTRUCTION as CL_INSTRUCTION
 
 pytest.register_assert_rewrite("context_pack_contract")
 from context_pack_contract import PACK, ContextPackToolContract  # noqa: E402
 
-CREDS = {
-    "private_key": "-----BEGIN PRIVATE KEY-----\nMIIfake\n-----END PRIVATE KEY-----",
-    "consumer_key": "3MVG.test",
-    "subject": "user@org.com",
-    "login_url": "login.salesforce.com",
-}
+# One end user (owner = xid) for the tests that don't care which.
+AUTH = ctx_auth("user-001")
+
 FAKE_TOKEN = "test-key"
 FAKE_BASE_URL = "https://beacon.test"
 
 @pytest.fixture
 def mock_async_clients():
-    with patch("agentic_context_claude.adapter.AsyncIngestionClient") as MockIngestion, \
-         patch("agentic_context_claude.adapter.AsyncRetrievalClient") as MockRetrieval, \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = (FAKE_TOKEN, FAKE_BASE_URL)
-        auth_inst.default_owner_type = "individual"
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.AsyncIngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.AsyncRetrievalClient") as MockRetrieval:
 
         ingestion = MagicMock()
         ingestion.close = AsyncMock(return_value=None)
@@ -84,7 +77,7 @@ def mock_async_clients():
 
 
 def _make_adapter(**overrides):
-    kwargs = dict(agent_id="agent-test", owner_id="user-001", **CREDS, use_async=True)
+    kwargs = dict(agent_id="agent-test", use_async=True)
     kwargs.update(overrides)
     return ClaudeAdapter(**kwargs)
 
@@ -107,16 +100,24 @@ class _Harness:
 
     def __init__(self, clients) -> None:
         self.retrieval = clients["retrieval"]
-        self.adapter = _make_adapter(context_mode="manual")
-        hooks = self.adapter.hooks(self.conversation_id, self.owner_id)
+        self.real = _make_adapter(context_mode="manual")
+        self.adapter = self.real
+        self.catalog = self.real._pack_catalog
+        hooks = self.real.hooks(self.conversation_id, self.owner_id, auth=AUTH)
         self._on_prompt = hooks["UserPromptSubmit"][0].hooks[0]
 
     def set_pack_response(self, return_value=None, *, raises=None) -> None:
         self.retrieval.get_context_pack = AsyncMock(return_value=return_value, side_effect=raises)
 
+    def pack_versions(self) -> dict[str, int]:
+        return self.real._pack_catalog.pack_versions
+
+    def catalog_block(self) -> str:
+        return self.real._pack_catalog.pack_list
+
     def make_tool(self, pack_ids):
-        self.adapter._allowed_pack_ids = set(pack_ids)
-        return self.adapter.make_get_context_pack_tool(self.conversation_id, self.owner_id)
+        self.catalog.pack_ids = set(pack_ids)
+        return self.real.make_get_context_pack_tool(self.conversation_id, self.owner_id, auth=AUTH)
 
     async def invoke(self, tool, **args) -> dict:
         return _payload(await _invoke(tool, args))
@@ -141,7 +142,7 @@ class TestContextPackContract(ContextPackToolContract):
 class TestToolSurface:
     def test_returns_sdk_tool_named_get_context_pack(self, mock_async_clients):
         adapter = _make_adapter()
-        t = adapter.make_get_context_pack_tool("conv-1", "user-001")
+        t = adapter.make_get_context_pack_tool("conv-1", "user-001", auth=AUTH)
         assert getattr(t, "name", None) == "get_context_pack"
 
     def test_default_timeout_is_core_constant(self, mock_async_clients):
@@ -154,10 +155,11 @@ class TestPackReads:
     @pytest.mark.asyncio
     async def test_param_defaults_merge_and_drop_query(self, pack_harness):
         h = pack_harness
-        h.adapter._allowed_pack_ids = {"PlanRules"}
-        tool = h.adapter.make_get_context_pack_tool(
+        h.catalog.pack_ids = {"PlanRules"}
+        tool = h.real.make_get_context_pack_tool(
             "conv-1", "user-001",
             param_defaults={"policy_type": "MEDICAL"},
+            auth=AUTH,
         )
 
         await h.invoke(tool, context_pack_id="PlanRules",
@@ -176,13 +178,13 @@ class TestPackReads:
     @pytest.mark.asyncio
     async def test_empty_catalog_rejects_every_pack(self, pack_harness):
         h = pack_harness
-        tool = h.adapter.make_get_context_pack_tool("conv-1", "user-001")
+        tool = h.real.make_get_context_pack_tool("conv-1", "user-001", auth=AUTH)
         await h.load_catalog([])
 
         result = await h.invoke(tool, context_pack_id="PlanRules")
 
-        assert h.adapter._allowed_pack_ids == set()
-        assert h.adapter._allowed_context_pack_list == "[Available context packs]\n{}"
+        assert h.catalog.pack_ids == set()
+        assert h.catalog.pack_list == "[Available context packs]\n{}"
         # With no constructor fallback, an empty catalog means EVERY pack id is
         # invalid — the model learns to stop calling the tool until the catalog
         # populates.
@@ -214,9 +216,9 @@ class TestServerContextPackInstruction:
         rc.get_system_prompt = AsyncMock(side_effect=["SERVER V1", "SERVER V2"])
         adapter = _make_adapter()
 
-        assert await adapter.get_context_pack_instruction("conv-1") == "SERVER V1"
-        assert await adapter.get_context_pack_instruction("conv-1") == "SERVER V1"
-        assert await adapter.get_context_pack_instruction("conv-2") == "SERVER V2"
+        assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == "SERVER V1"
+        assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == "SERVER V1"
+        assert await adapter.get_context_pack_instruction("conv-2", auth=AUTH) == "SERVER V2"
         assert rc.get_system_prompt.await_count == 2
         rc.get_system_prompt.assert_awaited_with("context_pack_instruction")
 
@@ -226,7 +228,7 @@ class TestServerContextPackInstruction:
         rc.get_system_prompt = AsyncMock(return_value=None)
         adapter = _make_adapter()
 
-        assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
+        assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
 
     @pytest.mark.asyncio
     async def test_error_pins_fallback_for_the_session(self, mock_async_clients):
@@ -234,11 +236,11 @@ class TestServerContextPackInstruction:
         rc.get_system_prompt = AsyncMock(side_effect=[RuntimeError("boom"), "SERVER PROMPT"])
         adapter = _make_adapter()
 
-        assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
+        assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
         # No retry mid-session — the session keeps one instruction.
-        assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
+        assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
         # Within the failure cooldown a new session also skips the fetch.
-        assert await adapter.get_context_pack_instruction("conv-2") == CONTEXT_PACK_INSTRUCTION
+        assert await adapter.get_context_pack_instruction("conv-2", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
         assert rc.get_system_prompt.await_count == 1
 
     @pytest.mark.asyncio
@@ -249,7 +251,7 @@ class TestServerContextPackInstruction:
         rc.get_system_prompt = AsyncMock(return_value="SERVER PROMPT")
         rc.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
         adapter = _make_adapter()
-        callback = adapter.hooks("conv-1", "user-001")["UserPromptSubmit"][0].hooks[0]
+        callback = adapter.hooks("conv-1", "user-001", auth=AUTH)["UserPromptSubmit"][0].hooks[0]
 
         # No conversation id in the hook input, so both blocks go every turn.
         for _ in range(2):
@@ -267,6 +269,7 @@ class TestServerContextPackInstruction:
         adapter = _make_adapter()
         callback = adapter.hooks(
             "conv-1", "user-001", inject_context_pack_instruction=False,
+            auth=AUTH,
         )["UserPromptSubmit"][0].hooks[0]
 
         ctx = (await callback({}, None, None))["hookSpecificOutput"]["additionalContext"]
@@ -279,13 +282,8 @@ class TestServerContextPackInstruction:
 
 @pytest.fixture
 def mock_sync_clients():
-    with patch("agentic_context_claude.adapter.IngestionClient") as MockIngestion, \
-         patch("agentic_context_claude.adapter.RetrievalClient") as MockRetrieval, \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = (FAKE_TOKEN, FAKE_BASE_URL)
-        auth_inst.default_owner_type = "individual"
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.IngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.RetrievalClient") as MockRetrieval:
 
         MockIngestion.return_value = MagicMock()
         retrieval = MagicMock()
@@ -301,7 +299,7 @@ def test_sync_hook_injects_server_instruction(mock_sync_clients):
     retrieval = mock_sync_clients["retrieval"]
     retrieval.get_system_prompt = MagicMock(return_value="SERVER PROMPT")
     adapter = _make_adapter(use_async=False, context_mode="manual")
-    callback = adapter.hooks("conv-1", "user-001")["UserPromptSubmit"][0].hooks[0]
+    callback = adapter.hooks("conv-1", "user-001", auth=AUTH)["UserPromptSubmit"][0].hooks[0]
 
     for _ in range(2):
         ctx = callback({}, None, None)["hookSpecificOutput"]["additionalContext"]
@@ -312,7 +310,7 @@ def test_sync_hook_injects_server_instruction(mock_sync_clients):
 def test_sync_hook_404_falls_back(mock_sync_clients):
     mock_sync_clients["retrieval"].get_system_prompt = MagicMock(return_value=None)
     adapter = _make_adapter(use_async=False, context_mode="manual")
-    callback = adapter.hooks("conv-1", "user-001")["UserPromptSubmit"][0].hooks[0]
+    callback = adapter.hooks("conv-1", "user-001", auth=AUTH)["UserPromptSubmit"][0].hooks[0]
 
     ctx = callback({}, None, None)["hookSpecificOutput"]["additionalContext"]
     assert CONTEXT_PACK_INSTRUCTION in ctx

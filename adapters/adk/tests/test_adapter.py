@@ -11,6 +11,11 @@ import pytest
 from agentic_context import AsyncIngestionClient, AsyncRetrievalClient, AsyncSessionManager, Capabilities, Record
 from agentic_context_adk import GoogleAdkAdapter
 
+from ._auth import ctx_auth, fake_token, signed_in
+from .conftest import MOCK_OWNER, bind_sync, in_turn, register_auth, use_mock_connection, use_mock_manager
+
+OWNER = "user@test.com"
+
 
 def make_adapter() -> tuple[GoogleAdkAdapter, AsyncMock]:
     """Return adapter wired to a real AsyncSessionManager backed by a mock HTTP client."""
@@ -26,13 +31,12 @@ def make_adapter() -> tuple[GoogleAdkAdapter, AsyncMock]:
     mgr = AsyncSessionManager(client, agent_id="test-agent", owner_id="user@test.com")
     adapter = GoogleAdkAdapter(
         agent_id="test-agent",
-        owner_id="user@test.com",
-        session_manager=mgr,
         # These are record-plumbing tests: pin manual so the adapter injects no
         # context/instructions (auto — the default — would fast-seed at open and
         # embed the sufficiency instruction, perturbing the assertions here).
         context_mode="manual",
     )
+    use_mock_manager(adapter, mgr, owner=OWNER)
     return adapter, http
 
 
@@ -146,7 +150,7 @@ async def test_interaction_id_shared_within_turn_and_fresh_per_turn():
     tool_ctx = make_tool_ctx("s3")
 
     adapter._on_before_model(ctx, make_llm_request("Do it"))
-    adapter._on_after_model(ctx, make_llm_response("Thinking", is_tool_call=True))
+    await adapter._on_after_model_async(ctx, make_llm_response("Thinking", is_tool_call=True))
     adapter._on_before_tool(make_tool("run"), {"x": 1}, tool_ctx)
     adapter._on_after_tool(make_tool("run"), {}, tool_ctx, "done")
     id1 = adapter._interaction_ids["s3"]
@@ -158,122 +162,40 @@ async def test_interaction_id_shared_within_turn_and_fresh_per_turn():
     assert adapter._interaction_ids["s3"] != id1
 
 
-# ── set_owner ─────────────────────────────────────────────────────────────────
-
-def test_set_owner_without_turn_updates_default_owner_and_resets_sessions():
-    # No turn context (no _current_session_id set) → set_owner updates the
-    # default owner, which the owner_id property resolves to, and re-arms
-    # conversation-open for every session. Per-session manager rebinding under
-    # an active turn is covered by the interleaving regression tests below.
-    adapter, _ = make_adapter()
-    adapter._sessions_initialised.add("old-sess")
-    adapter.set_owner("alice@example.com")
-    assert adapter.owner_id == "alice@example.com"
-    assert adapter._owner_participant_id == "alice@example.com"
-    assert adapter._default_owner == "alice@example.com"
-    assert len(adapter._sessions_initialised) == 0
-
-
-def test_set_owner_before_mgr_built():
-    # Regression: bootstrapping owner_id at construction (before the first turn
-    # has fired _ensure_clients) used to crash. set_owner should update the
-    # default owner and NOT touch the event loop / build any manager;
-    # _ensure_clients then builds the shared clients on the first turn, and
-    # managers are built lazily per session.
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy",
-        consumer_key="dummy",
-        subject="dummy@example.com",
-        login_url="login.example.com",
-    )
-    adapter = GoogleAdkAdapter(agent_id="test-agent", auth=auth)
-    assert adapter._client is None  # confirm lazy-init path — no clients yet
-    assert not adapter._managers  # no per-session managers yet
-
-    adapter.set_owner("alice@example.com")
-
-    assert adapter.owner_id == "alice@example.com"
-    assert adapter._owner_participant_id == "alice@example.com"
-    assert adapter._client is None  # still not built
-    assert not adapter._managers  # still no managers
-
+# ── owner comes from the bound auth ───────────────────────────────────────────
 
 def test_session_manager_carries_framework_agent_label():
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy",
-        consumer_key="dummy",
-        subject="dummy@example.com",
-        login_url="login.example.com",
-    )
-    adapter = GoogleAdkAdapter(agent_id="test-agent", owner_id="user@test.com", auth=auth)
-    adapter._client = MagicMock()  # skip the token exchange; manager build is local
+    adapter = GoogleAdkAdapter(agent_id="test-agent")
+    use_mock_connection(adapter, MagicMock(), owner=OWNER)  # no token exchange; manager build is local
     mgr = adapter._manager_for("sess-1")
     assert mgr._agent_participant_variable["AiAgentType"] == "GoogleADK"
     assert mgr._agent_participant_variable["AiAgentApiName"] == "test-agent"
+    assert mgr._owner_id == OWNER
 
 
 def test_agent_participant_variable_full_override_wins():
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy",
-        consumer_key="dummy",
-        subject="dummy@example.com",
-        login_url="login.example.com",
-    )
     custom = {"AiAgentType": "MyRuntime", "AiAgentApiName": "override"}
-    adapter = GoogleAdkAdapter(
-        agent_id="test-agent", owner_id="user@test.com", auth=auth,
-        agent_participant_variable=custom,
-    )
-    adapter._client = MagicMock()
+    adapter = GoogleAdkAdapter(agent_id="test-agent", agent_participant_variable=custom)
+    use_mock_connection(adapter, MagicMock())
     assert adapter._manager_for("sess-1")._agent_participant_variable == custom
 
 
-def test_agent_participant_variable_rejected_with_injected_manager():
-    with pytest.raises(ValueError, match="agent_participant_variable"):
-        GoogleAdkAdapter(
-            agent_id="test-agent", owner_id="user@test.com",
-            session_manager=AsyncMock(), agent_participant_variable={},
-        )
-
-
-def test_set_owner_patches_buffered_records():
-    # Simulate a turn where the user sends their email. before_model buffers it
-    # under placeholder; set_owner fires mid-turn (before after_model
-    # flushes) and should patch the buffer so the flush uses the real ID.
-    adapter, _ = make_adapter()
-    adapter.owner_id = "placeholder"  # routes to _default_owner; _owner_participant_id derives from it
-
-    ctx = make_ctx("s-patch")
-    adapter._on_before_model(ctx, make_llm_request("alice@example.com"))
-
-    # Buffer has placeholder — not yet flushed.
-    pre_ids = {r.participant_id for r in adapter._buffers.get("s-patch", [])}
-    assert "placeholder" in pre_ids
-
-    # set_owner fires mid-turn (e.g. LLM calls start_session tool).
-    adapter.set_owner("alice@example.com")
-
-    # Buffer should now have the real participant ID before after_model flushes.
-    post_ids = {r.participant_id for r in adapter._buffers.get("s-patch", [])}
-    assert "placeholder" not in post_ids
-    assert "alice@example.com" in post_ids
+def test_unbound_session_builds_no_manager_and_has_no_owner():
+    adapter = GoogleAdkAdapter(agent_id="test-agent")
+    assert adapter._manager_for("sess-1") is None
+    assert adapter._owner_for_session("sess-1") is None
+    assert adapter.owner_id is None
 
 
 # ── agent_reasoning vs agent_response ────────────────────────────────────────
 
-def test_tool_call_model_output_is_buffered_agent_reasoning_trace():
+async def test_tool_call_model_output_is_buffered_agent_reasoning_trace():
     """A model turn that calls a tool emits agent_reasoning (not agent_response),
     as a Trace with the text in ``variable``, and is NOT flushed mid-turn."""
     adapter, _ = make_adapter()
     ctx = make_ctx("s5")
     adapter._on_before_model(ctx, make_llm_request("q"))
-    adapter._on_after_model(ctx, make_llm_response("reasoning text", is_tool_call=True))
+    await adapter._on_after_model_async(ctx, make_llm_response("reasoning text", is_tool_call=True))
 
     assert "s5" in adapter._buffers  # not flushed mid-turn
     buf = adapter._buffers["s5"]
@@ -282,6 +204,103 @@ def test_tool_call_model_output_is_buffered_agent_reasoning_trace():
     assert reasoning.content is None
     assert reasoning.variable == {"OutputValueText": "reasoning text"}
     assert reasoning.category == "Trace"
+
+
+async def test_thought_parts_are_agent_reasoning_not_reply_text():
+    """Gemini thought parts (``part.thought is True``) are an agent_reasoning
+    Trace and stay out of the agent_response text."""
+    adapter, _ = make_adapter()
+    ctx = make_ctx("s6")
+    adapter._on_before_model(ctx, make_llm_request("q"))
+    resp = make_llm_response("Here you go")
+    thought = MagicMock()
+    thought.text, thought.thought, thought.function_call = "user wants X", True, None
+    resp.content.parts = [thought, *resp.content.parts]
+    captured: list = []
+    adapter._on_turn_end_async = _capture_turn(adapter, captured)  # type: ignore[method-assign]
+    await adapter._on_after_model_async(ctx, resp)
+
+    types = [r.event_type for r in captured]
+    assert types == ["user_message", "agent_reasoning", "agent_response"]
+    reasoning, response = captured[1], captured[2]
+    assert (reasoning.category, reasoning.content) == ("Trace", None)
+    assert reasoning.variable == {"OutputValueText": "user wants X"}
+    assert response.content == "Here you go"
+
+
+async def test_thought_and_tool_call_text_are_both_reasoning():
+    """With a tool call, the thought and the visible text are each an
+    agent_reasoning Trace (thought first); no agent_response."""
+    adapter, _ = make_adapter()
+    ctx = make_ctx("s7")
+    adapter._on_before_model(ctx, make_llm_request("q"))
+    resp = make_llm_response("let me check", is_tool_call=True)
+    thought = MagicMock()
+    thought.text, thought.thought, thought.function_call = "need lookup", True, None
+    resp.content.parts = [thought, *resp.content.parts]
+    await adapter._on_after_model_async(ctx, resp)
+
+    buf = adapter._buffers["s7"]
+    assert [r.event_type for r in buf] == ["user_message", "agent_reasoning", "agent_reasoning"]
+    assert [r.variable for r in buf[1:]] == [
+        {"OutputValueText": "need lookup"}, {"OutputValueText": "let me check"},
+    ]
+
+
+def _thought_part(text: str) -> MagicMock:
+    part = MagicMock()
+    part.text, part.thought, part.function_call = text, True, None
+    return part
+
+
+async def test_tokens_are_on_one_record_per_model_call():
+    """A response that yields two records counts its tokens once, on the last."""
+    adapter, _ = make_adapter()
+    ctx = make_ctx("s8")
+    adapter._on_before_model(ctx, make_llm_request("q"))
+    resp = make_llm_response("let me check", is_tool_call=True)
+    resp.usage_metadata = MagicMock(prompt_token_count=10, candidates_token_count=5)
+    resp.content.parts = [_thought_part("need lookup"), *resp.content.parts]
+    await adapter._on_after_model_async(ctx, resp)
+
+    first, last = adapter._buffers["s8"][1:]
+    assert "prompt_tokens" not in first.metadata
+    assert (last.metadata["prompt_tokens"], last.metadata["output_tokens"]) == (10, 5)
+
+
+async def test_partial_sse_chunks_are_skipped():
+    """SSE streaming calls after_model per partial chunk: those neither record
+    nor end the turn; the complete response does."""
+    adapter, _ = make_adapter()
+    ctx = make_ctx("s9")
+    adapter._on_before_model(ctx, make_llm_request("q"))
+    partial = make_llm_response("Here")
+    partial.partial = True
+    await adapter._on_after_model_async(ctx, partial)
+    assert [r.event_type for r in adapter._buffers["s9"]] == ["user_message"]
+
+    captured: list = []
+    adapter._on_turn_end_async = _capture_turn(adapter, captured)  # type: ignore[method-assign]
+    await adapter._on_after_model_async(ctx, make_llm_response("Here you go"))
+    assert [r.event_type for r in captured] == ["user_message", "agent_response"]
+
+
+async def test_thought_only_final_response_ends_the_turn_without_a_reply():
+    adapter, _ = make_adapter()
+    ctx = make_ctx("s10")
+    adapter._on_before_model(ctx, make_llm_request("q"))
+    resp = make_llm_response()
+    resp.content.parts = [_thought_part("nothing to say")]
+    captured: list = []
+    adapter._on_turn_end_async = _capture_turn(adapter, captured)  # type: ignore[method-assign]
+    await adapter._on_after_model_async(ctx, resp)
+    assert [r.event_type for r in captured] == ["user_message", "agent_reasoning"]
+
+
+def _capture_turn(adapter, out: list):
+    async def capture(session_id: str) -> None:
+        out.extend(adapter._buffers.pop(session_id, []))
+    return capture
 
 
 # ── tool_call and tool_result records ────────────────────────────────────────
@@ -365,9 +384,9 @@ async def test_ensure_conversation_creates_fresh_per_session():
     mgr.create_session = AsyncMock()
 
     adapter = GoogleAdkAdapter(
-        agent_id="test-agent", owner_id="user@test.com",
-        session_manager=mgr,
+        agent_id="test-agent",
     )
+    use_mock_manager(adapter, mgr)
 
     await adapter._ensure_conversation("new-sess-1")
 
@@ -382,9 +401,9 @@ async def test_wrap_before_model_only_calls_ensure_conversation_once():
     mgr.get_context = AsyncMock(return_value=None)
 
     adapter = GoogleAdkAdapter(
-        agent_id="test-agent", owner_id="user@test.com",
-        session_manager=mgr,
+        agent_id="test-agent",
     )
+    use_mock_manager(adapter, mgr)
 
     async def noop(ctx, req): return None  # noqa: RUF029
     cb = adapter.wrap_before_model(existing=noop)
@@ -429,15 +448,15 @@ async def test_get_context_delegates_to_injected_session_manager(with_retrieval)
     )
     adapter = GoogleAdkAdapter(
         agent_id="test-agent",
-        owner_id="user@test.com",
-        session_manager=mgr,
     )
+    use_mock_manager(adapter, mgr)
 
-    result = await adapter.get_context()
+    # Outside a turn get_context needs auth=; the owner has no session yet.
+    result = await adapter.get_context(auth=adapter._mock_auth)
     assert result is None
 
 
-# ── make_start_session_tool ───────────────────────────────────────────────────
+# ── ADK tool factories ─────────────────────────────────────────────────────────
 # google-adk uses _UnionGenericAlias which is deprecated in Python 3.14 and
 # raises DeprecationWarning on import. Suppress it in tests that must import
 # the ADK package — the warning is a google-adk/Python 3.14 compatibility issue,
@@ -445,48 +464,6 @@ async def test_get_context_delegates_to_injected_session_manager(with_retrieval)
 import warnings as _warnings
 _ADK_IMPORT_WARNING = ("ignore", ".*_UnionGenericAlias.*", DeprecationWarning)
 _ADK_BASE_AGENT_CONFIG_WARNING = ("ignore", ".*BaseAgentConfig.*", DeprecationWarning)
-
-
-def _make_tool_suppressed(adapter):
-    with _warnings.catch_warnings():
-        _warnings.filterwarnings(*_ADK_IMPORT_WARNING)
-        _warnings.filterwarnings(*_ADK_BASE_AGENT_CONFIG_WARNING)
-        return adapter.make_start_session_tool()
-
-
-def test_make_start_session_tool_sets_owner_and_returns_success():
-    adapter, _ = make_adapter()
-    tool = _make_tool_suppressed(adapter)
-    # Duck-type check — avoid re-importing FunctionTool to keep the warning isolated
-    assert hasattr(tool, "func") and callable(tool.func)
-    assert tool.__class__.__name__ == "FunctionTool"
-
-    result = tool.func("alice@example.com")
-    assert adapter.owner_id == "alice@example.com"
-    assert adapter._owner_participant_id == "alice@example.com"
-    assert result == {"status": "success", "customerEmail": "alice@example.com"}
-
-
-def test_make_start_session_tool_docstring_mentions_own_email():
-    """LLM uses the docstring to decide when to call the tool — it must distinguish
-    'user's own email' from 'email mentioned in context'."""
-    adapter, _ = make_adapter()
-    tool = _make_tool_suppressed(adapter)
-    doc = tool.func.__doc__ or ""
-    assert "own" in doc.lower()
-    assert "not" in doc.lower()  # must warn against false-positive cases
-
-
-def test_make_start_session_tool_independent_per_adapter():
-    """Two adapters each get their own closure — calling one does not affect the other."""
-    adapter_a, _ = make_adapter()
-    adapter_b, _ = make_adapter()
-    tool_a = _make_tool_suppressed(adapter_a)
-    tool_b = _make_tool_suppressed(adapter_b)
-    tool_a.func("alice@example.com")
-    tool_b.func("bob@example.com")
-    assert adapter_a.owner_id == "alice@example.com"
-    assert adapter_b.owner_id == "bob@example.com"
 
 
 # ── make_context_retrieval_tool + default_tools ─────────────────────────────────────
@@ -520,9 +497,9 @@ def _adapter_with_mock_mgr(get_context_return=None) -> tuple[GoogleAdkAdapter, A
     mgr.create_session = AsyncMock()
     mgr.get_context = AsyncMock(return_value=get_context_return)
     adapter = GoogleAdkAdapter(
-        agent_id="test-agent", owner_id="user@test.com", session_manager=mgr,
-        context_mode="manual",
+        agent_id="test-agent", context_mode="manual",
     )
+    use_mock_manager(adapter, mgr)
     return adapter, mgr
 
 
@@ -550,7 +527,8 @@ async def test_get_context_tool_delegates_to_adapter_get_context(kwargs):
     tool = _make_context_retrieval_tool_suppressed(adapter)
     assert hasattr(tool, "func") and callable(tool.func)
     assert tool.__class__.__name__ == "FunctionTool"
-    result = await tool.func(**kwargs)
+    with in_turn("sess-tool"):
+        result = await tool.func(**kwargs)
     adapter.get_context.assert_awaited_once_with()
     assert result == {"userContext": [{"entry": "PROFILE_FACT[1]\n  plan=Pro"}]}
 
@@ -561,7 +539,8 @@ async def test_get_context_tool_returns_empty_list_when_no_memory():
     adapter, _ = _adapter_with_mock_mgr()
     adapter.get_context = AsyncMock(return_value=None)
     tool = _make_context_retrieval_tool_suppressed(adapter)
-    result = await tool.func()
+    with in_turn("sess-tool"):
+        result = await tool.func()
     assert result == {"userContext": []}
 
 
@@ -599,7 +578,7 @@ async def test_get_context_tool_audit_logs_the_read(caplog):
     adapter, _ = _adapter_with_mock_mgr()
     adapter.get_context = AsyncMock(return_value={"userContext": [{"entry": secret}]})
     tool = _make_context_retrieval_tool_suppressed(adapter)
-    with caplog.at_level(logging.INFO, logger="agentic_context_adk.adapter"):
+    with caplog.at_level(logging.INFO, logger="agentic_context_adk.adapter"), in_turn("sess-tool"):
         await tool.func(topic="billing history")
     audit = [r for r in caplog.records if "recall_customer_context" in r.getMessage()]
     assert len(audit) == 1, "expected exactly one audit log for the on-demand read"
@@ -637,9 +616,10 @@ def _auto_adapter(get_context_return=None, **kwargs) -> tuple[GoogleAdkAdapter, 
         return_value=get_context_return or {"userContext": [{"entry": "plan=Pro"}]},
     )
     adapter = GoogleAdkAdapter(
-        agent_id="test-agent", owner_id="user@test.com",
-        session_manager=mgr, context_mode="auto", **kwargs,
+        agent_id="test-agent",
+        context_mode="auto", **kwargs,
     )
+    use_mock_manager(adapter, mgr)
     return adapter, mgr
 
 
@@ -687,28 +667,48 @@ async def test_auto_injects_at_open_then_stops():
 
 
 @pytest.mark.asyncio
-async def test_auto_re_seeds_on_owner_switch_mid_session():
-    """set_owner re-arms conversation-open, so a re-identified session re-seeds.
-
-    Auto-detect fires set_owner when session.user_id resolves to a real owner;
-    that discards the session from _sessions_initialised, which correctly makes
-    the next turn look like a fresh conversation-open for the new owner.
-    """
+async def test_auto_re_seeds_when_the_owner_signs_in_again():
+    """Binding a session to a new auth for the same owner (re-sign-in)
+    re-arms conversation-open on the new connection, so the next turn
+    re-seeds."""
     adapter, mgr = _auto_adapter()
     cb = adapter.wrap_before_model()
 
-    # Turn 1: opens under the construction-time owner.
+    # Turn 1: opens under the mock auth's owner.
     req1 = make_llm_request_with_config("BASE")
     await cb(make_ctx("s-reid"), req1)
     assert "plan=Pro" in req1.config.system_instruction
     mgr.get_context.reset_mock()
 
-    # Turn 2: the real user identifies → set_owner re-arms open → re-seed.
-    ctx2 = SimpleNamespace(session=SimpleNamespace(id="s-reid", user_id="real@user.com"))
+    # The same user signs in again (a new auth object) → re-seed.
+    again = ctx_auth(MOCK_OWNER)
+    register_auth(adapter, again)
+    await adapter.bind_auth("s-reid", again)
     req2 = make_llm_request_with_config("BASE")
-    await cb(ctx2, req2)
+    await cb(make_ctx("s-reid"), req2)
     mgr.get_context.assert_awaited()
     assert "plan=Pro" in req2.config.system_instruction
+
+
+@pytest.mark.asyncio
+async def test_binding_an_open_session_to_another_owner_raises():
+    adapter, _ = _auto_adapter()
+    await adapter.wrap_before_model()(make_ctx("s-own"), make_llm_request_with_config("BASE"))
+    other = ctx_auth("real@user.com")
+    register_auth(adapter, other)
+    with pytest.raises(ValueError, match="belongs to another owner"):
+        await adapter.bind_auth("s-own", other)
+    assert adapter._owner_for_session("s-own") == MOCK_OWNER
+
+
+@pytest.mark.asyncio
+async def test_session_user_id_is_never_an_owner():
+    """ADK's session.user_id doesn't pick the owner: only the bound auth does."""
+    adapter, _ = _auto_adapter()
+    cb = adapter.wrap_before_model()
+    ctx = SimpleNamespace(session=SimpleNamespace(id="s-uid", user_id="someone@else.com"))
+    await cb(ctx, make_llm_request_with_config("BASE"))
+    assert adapter._owner_for_session("s-uid") == "user@test.com"
 
 
 @pytest.mark.asyncio
@@ -736,35 +736,32 @@ from agentic_context_adk.adapter import _current_session_id
 
 
 def _factory_adapter() -> GoogleAdkAdapter:
-    """Adapter on the auth/factory path: builds a DISTINCT AsyncSessionManager per
-    session, sharing mock HTTP clients. This is the real production topology —
-    unlike make_adapter()/_adapter_with_mock_mgr() which inject one shared manager.
+    """Adapter that builds a DISTINCT AsyncSessionManager per session, over mock
+    HTTP clients. This is the real production topology — unlike
+    make_adapter()/_adapter_with_mock_mgr() which inject one shared manager.
+    Bind each session with :func:`_bind` (one end user's ContextAuth each).
     """
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy", consumer_key="dummy",
-        subject="dummy@example.com", login_url="login.example.com",
-    )
-    adapter = GoogleAdkAdapter(agent_id="test-agent", owner_id="placeholder", auth=auth)
-
-    # Inject mock HTTP clients and drop the auth so _ensure_clients is a pure
-    # no-op (guard: _auth is None) — the factory path in _manager_for then builds
-    # real per-session AsyncSessionManager instances over the mocks, no network.
+    adapter = GoogleAdkAdapter(agent_id="test-agent")
     http = AsyncMock()
     http.post = AsyncMock(return_value=_mock_response({}))
     http.aclose = AsyncMock()
-    adapter._client = AsyncIngestionClient(base_url="https://beacon.test", api_key="k", client=http)
-    adapter._retrieval = AsyncRetrievalClient(base_url="https://beacon.test", api_key="k", client=AsyncMock())
+    retrieval = AsyncRetrievalClient(base_url="https://beacon.test", api_key="k", client=AsyncMock())
     # The bare AsyncMock transport can't build a real response; treat the
     # server prompt as unpublished so the bundled instruction is used.
-    adapter._retrieval.get_system_prompt = AsyncMock(return_value=None)
-    adapter._auth = None
+    retrieval.get_system_prompt = AsyncMock(return_value=None)
+    adapter._mock_clients = (
+        AsyncIngestionClient(base_url="https://beacon.test", api_key="k", client=http),
+        retrieval,
+    )
     return adapter
 
 
-def _ctx_with_user(session_id: str, user_id: str) -> SimpleNamespace:
-    return SimpleNamespace(session=SimpleNamespace(id=session_id, user_id=user_id))
+def _bind(adapter: GoogleAdkAdapter, session_id: str, owner: str):
+    """Bind ``session_id`` to a new ContextAuth for ``owner`` on mock clients."""
+    auth = ctx_auth(owner)
+    register_auth(adapter, auth, *adapter._mock_clients)
+    bind_sync(adapter, session_id, auth)
+    return auth
 
 
 @pytest.mark.asyncio
@@ -772,20 +769,18 @@ async def test_interleaved_turns_do_not_cross_attribute_owner():
     """The core race regression: two users' turns interleave on one adapter, and
     each turn must bind to its OWN owner — never the other's.
 
-    A 2-party barrier forces both turns to pause AFTER both have called set_owner,
-    which is the worst case: with the old single-shared-owner design, whichever
-    turn wrote last would win and BOTH turns would read that owner. With the fix,
-    each turn resolves its owner from its own task-local ContextVar + the
-    per-session owner map, so no cross-attribution occurs.
+    A 2-party barrier forces both turns to pause mid-callback, the worst case.
+    Each turn resolves its owner from its own task-local ContextVar + the
+    session's bound auth, so no cross-attribution occurs.
     """
     adapter = _factory_adapter()
     barrier = _asyncio.Barrier(2)
     captured: dict[str, dict] = {}
 
     def make_existing(session_id: str):
-        # Runs inside wrap_before_model AFTER set_owner + _ensure_conversation.
+        # Runs inside wrap_before_model AFTER _ensure_conversation.
         async def existing(ctx, req):
-            await barrier.wait()  # both turns are now past their set_owner
+            await barrier.wait()  # both turns are now mid-callback
             captured[session_id] = {
                 "owner_id": adapter.owner_id,
                 "participant": adapter._owner_participant_id,
@@ -793,9 +788,10 @@ async def test_interleaved_turns_do_not_cross_attribute_owner():
             }
         return existing
 
-    async def run_turn(session_id: str, user_id: str):
+    async def run_turn(session_id: str, owner: str):
+        await adapter.bind_auth(session_id, _bind(adapter, session_id, owner))
         cb = adapter.wrap_before_model(existing=make_existing(session_id))
-        await cb(_ctx_with_user(session_id, user_id), make_llm_request("hi"))
+        await cb(make_ctx(session_id), make_llm_request("hi"))
 
     await _asyncio.gather(
         run_turn("sess-alice", "alice@example.com"),
@@ -813,13 +809,12 @@ async def test_interleaved_turns_do_not_cross_attribute_owner():
     assert captured["sess-bob"]["mgr_owner"] == "bob@example.com"
 
 
-@pytest.mark.asyncio
-async def test_per_session_managers_are_distinct_instances():
+def test_per_session_managers_are_distinct_instances():
     """Two sessions must get different AsyncSessionManager objects with their own
     owners — proving the fix isn't a single shared manager being re-pointed."""
     adapter = _factory_adapter()
-    adapter._session_owners["sess-a"] = "alice@example.com"
-    adapter._session_owners["sess-b"] = "bob@example.com"
+    _bind(adapter, "sess-a", "alice@example.com")
+    _bind(adapter, "sess-b", "bob@example.com")
 
     mgr_a = adapter._manager_for("sess-a")
     mgr_b = adapter._manager_for("sess-b")
@@ -831,119 +826,54 @@ async def test_per_session_managers_are_distinct_instances():
     assert adapter._manager_for("sess-a") is mgr_a
 
 
-def test_owner_id_property_falls_back_to_default_without_turn_context():
-    """Outside any turn (no ContextVar set), owner_id reads the default owner."""
+def test_owner_id_property_is_none_without_turn_context():
+    """Outside any turn (no ContextVar set), there is no owner."""
     adapter = _factory_adapter()
+    _bind(adapter, "sess-a", "alice@example.com")
     assert _current_session_id.get() is None
-    assert adapter.owner_id == "placeholder"
-    adapter.set_owner("carol@example.com")  # no turn ctx → updates default
-    assert adapter.owner_id == "carol@example.com"
+    assert adapter.owner_id is None
+    with in_turn("sess-a"):
+        assert adapter.owner_id == "alice@example.com"
 
 
 @pytest.mark.asyncio
-async def test_set_owner_inside_turn_binds_only_current_session():
-    """set_owner called inside a turn (ContextVar set) rebinds ONLY that session,
-    writing to the instance-level owner map (not a ContextVar) so the write
-    survives the tool's throwaway child-task context and does not disturb the
-    default owner or other sessions."""
+async def test_bound_owner_is_visible_from_tool_child_task():
+    """ADK runs tools in a child asyncio task (a copy_context snapshot). The
+    _current_session_id set in the parent turn is visible there, so the tool
+    resolves the session's bound owner."""
     adapter = _factory_adapter()
+    _bind(adapter, "sess-tool", "erin@example.com")
+    seen: list[str | None] = []
 
-    async def turn():
-        _current_session_id.set("sess-x")
-        adapter.set_owner("dana@company.com")
-
-    await turn()
-
-    # The session was bound in the shared instance map; default owner untouched.
-    assert adapter._session_owners["sess-x"] == "dana@company.com"
-    assert adapter._default_owner == "placeholder"
-    # And a brand-new, unrelated session still resolves to the default.
-    assert adapter._session_owners.get("sess-y") is None
-
-
-@pytest.mark.asyncio
-async def test_set_owner_does_not_patch_another_sessions_buffer():
-    """set_owner's buffer patch must be scoped to the CURRENT turn's session.
-
-    Regression for the cross-attribution the fix targets: both Alice and Bob
-    buffer a message under placeholder (identity not yet known), then
-    Bob's turn calls set_owner. Bob's buffered record must be rewritten to Bob;
-    Alice's must be left untouched — a global patch would steal Alice's message
-    into Bob's owner on flush."""
-    adapter = _factory_adapter()
-
-    # Two concurrent sessions each buffer a user message before identity is known.
-    async def buffer_turn(session_id: str):
-        _current_session_id.set(session_id)
-        adapter._on_before_model(make_ctx(session_id), make_llm_request("hi there"))
-
-    await buffer_turn("sess-alice")
-    await buffer_turn("sess-bob")
-    assert "placeholder" in {r.participant_id for r in adapter._buffers["sess-alice"]}
-    assert "placeholder" in {r.participant_id for r in adapter._buffers["sess-bob"]}
-
-    # Bob's turn establishes identity mid-turn (e.g. via the start_session tool).
-    async def bob_sets_owner():
-        _current_session_id.set("sess-bob")
-        adapter.set_owner("bob@example.com")
-
-    await bob_sets_owner()
-
-    # Bob's buffer is corrected; Alice's is untouched (no cross-attribution).
-    bob_ids = {r.participant_id for r in adapter._buffers["sess-bob"]}
-    alice_ids = {r.participant_id for r in adapter._buffers["sess-alice"]}
-    assert bob_ids == {"bob@example.com"}
-    assert alice_ids == {"placeholder"}
-
-
-@pytest.mark.asyncio
-async def test_set_owner_write_propagates_from_tool_child_task():
-    """Production relies on set_owner being called from an ADK tool that runs in a
-    child asyncio task (a copy_context snapshot). The _current_session_id set in
-    the parent turn must be visible in that child task, and the set_owner write
-    (to the instance-level map, NOT a ContextVar) must survive back to the parent.
-    Mirrors ADK's tool execution: set the var in the parent, then run set_owner in
-    a child task via create_task (which snapshots the parent context)."""
-    adapter = _factory_adapter()
+    async def child_tool_call():
+        seen.append(adapter.owner_id)
 
     async def parent_turn():
         _current_session_id.set("sess-tool")
-        # Child task inherits the parent's context snapshot (as ADK's tool runner
-        # does). set_owner resolves sid from the inherited ContextVar and writes
-        # the instance map, which is shared — so the binding survives task exit.
-        await _asyncio.create_task(_child_tool_call(adapter))
-        # Back in the parent: the child's write is visible, and owner_id resolves.
-        assert adapter._session_owners["sess-tool"] == "erin@example.com"
-        assert adapter.owner_id == "erin@example.com"
+        await _asyncio.create_task(child_tool_call())
 
     await parent_turn()
-
-
-async def _child_tool_call(adapter):
-    # Simulates the body of an ADK-spawned tool (e.g. start_session).
-    adapter.set_owner("erin@example.com")
+    assert seen == ["erin@example.com"]
 
 
 def test_eviction_preserves_owner_binding_but_drops_manager():
-    """LRU eviction must free the expensive manager but KEEP the cheap owner-id
-    string — dropping it would silently re-default a paused user's identity to
-    _default_owner and mis-attribute their next turn."""
+    """LRU eviction must free the expensive manager but KEEP the cheap binding —
+    dropping it would leave a paused user's session unbound."""
     adapter = _factory_adapter()
     adapter._MGR_CAP = 1  # force eviction on the second session
 
-    adapter._session_owners["sess-old"] = "old@example.com"
+    _bind(adapter, "sess-old", "old@example.com")
     mgr_old = adapter._manager_for("sess-old")
     assert mgr_old is not None
 
-    adapter._session_owners["sess-new"] = "new@example.com"
+    _bind(adapter, "sess-new", "new@example.com")
     adapter._manager_for("sess-new")  # exceeds cap → evicts the idle sess-old mgr
 
     # Manager gone from the cache, but the owner binding survives.
-    assert "sess-old" not in adapter._managers
-    assert adapter._session_owners["sess-old"] == "old@example.com"
-    # The owner resolves correctly for that session even after eviction.
-    _current_session_id.set("sess-old")
-    assert adapter.owner_id == "old@example.com"
+    assert not any(k[0] == "sess-old" for k in adapter._managers)
+    assert adapter._owner_for_session("sess-old") == "old@example.com"
+    with in_turn("sess-old"):
+        assert adapter.owner_id == "old@example.com"
 
 
 # ── callback_kwargs ───────────────────────────────────────────────────────────
@@ -1007,12 +937,8 @@ def _make_adapter_with_client() -> tuple[GoogleAdkAdapter, AsyncMock]:
     mgr = AsyncSessionManager(ingestion_client, agent_id="test-agent", owner_id="user@test.com")
     adapter = GoogleAdkAdapter(
         agent_id="test-agent",
-        owner_id="user@test.com",
-        session_manager=mgr,
-        retrieval_client=AsyncMock(),
     )
-    # Manually set _client so add_participant takes the live HTTP path (not test-mode no-op)
-    adapter._client = ingestion_client  # type: ignore[attr-defined]
+    use_mock_manager(adapter, mgr, retrieval=AsyncMock())
     return adapter, http
 
 
@@ -1026,8 +952,11 @@ async def test_add_participant_calls_beacon(participant_id, participant_type):
     adapter, http = _make_adapter_with_client()
     # AsyncSessionManager unifies conversation + session under _session_id, so
     # it serves as both ids. add_participant resolves the current session's
-    # manager (the injected one here, since no turn context is active).
-    adapter._injected_mgr._session_id = "sess-123"  # type: ignore[attr-defined]
+    # manager — this turn's.
+    from agentic_context_adk.adapter import _current_session_id
+
+    _current_session_id.set("sess-123")
+    adapter._manager_for("sess-123")._session_id = "sess-123"  # type: ignore[attr-defined]
 
     await adapter.add_participant(participant_id, participant_type=participant_type)
 
@@ -1044,18 +973,30 @@ async def test_add_participant_no_op_before_first_turn():
     """Should not raise when conversation not yet initialised — just warns."""
     adapter, http = _make_adapter_with_client()
 
-    await adapter.add_participant("billing-agent-participant")  # must not raise
+    with in_turn("sess-123"):
+        await adapter.add_participant("billing-agent-participant")  # must not raise
 
     http.post.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_add_participant_no_op_in_test_mode():
-    """session_manager injection sets _client=None — should not raise."""
-    adapter, _ = make_adapter()
-    adapter._injected_mgr._session_id = "sess-123"  # type: ignore[attr-defined]
+async def test_add_participant_outside_a_turn_needs_auth():
+    adapter, http = _make_adapter_with_client()
+    with pytest.raises(ValueError, match="auth= is required"):
+        await adapter.add_participant("billing-agent-participant")
+    # With auth=: the owner's last session (none yet) → no-op, no raise.
+    await adapter.add_participant("billing-agent-participant", auth=adapter._mock_auth)
+    http.post.assert_not_called()
 
-    await adapter.add_participant("billing-agent-participant")  # must not raise
+
+@pytest.mark.asyncio
+async def test_add_participant_no_op_in_test_mode():
+    """A mock connection — should not raise."""
+    adapter, _ = make_adapter()
+    adapter._manager_for("sess-123")._session_id = "sess-123"  # type: ignore[attr-defined]
+
+    with in_turn("sess-123"):
+        await adapter.add_participant("billing-agent-participant")  # must not raise
 
 
 # ── W2 — per-conversation config (adapter.hooks / adapter.apply) ───────────────
@@ -1068,55 +1009,33 @@ async def test_add_participant_no_op_in_test_mode():
 
 
 def _auth_adapter(**kwargs) -> GoogleAdkAdapter:
-    """Auth/factory-path adapter with mock HTTP clients — no owner_id by default.
+    """Adapter with mock HTTP clients and no bound sessions, forwarding W2 kwargs.
 
-    Mirrors _factory_adapter but leaves owner_id unset (the modern per-
-    conversation path) unless a test passes it, and forwards W2 kwargs. Builds
-    real per-session AsyncSessionManagers over mock HTTP, so _manager_for's
-    owner-None gate and the hook→set_owner wiring are exercised for real.
+    Builds real per-session AsyncSessionManagers over mock HTTP once a session
+    is bound (:func:`_bind`), so _manager_for's no-auth gate is exercised for real.
     """
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy", consumer_key="dummy",
-        subject="dummy@example.com", login_url="login.example.com",
-    )
-    adapter = GoogleAdkAdapter(agent_id="test-agent", auth=auth, **kwargs)
+    adapter = GoogleAdkAdapter(agent_id="test-agent", **kwargs)
     http = AsyncMock()
     http.post = AsyncMock(return_value=_mock_response({}))
     http.aclose = AsyncMock()
-    adapter._auth = None  # make _ensure_clients a no-op
-    adapter._client = AsyncIngestionClient(base_url="https://beacon.test", api_key="k", client=http)
-    adapter._retrieval = None
+    adapter._mock_clients = (
+        AsyncIngestionClient(base_url="https://beacon.test", api_key="k", client=http), None,
+    )
     return adapter
 
 
-# ── W2a — owner_id optional / None ─────────────────────────────────────────────
+# ── W2a — unbound sessions record and read nothing ────────────────────────────
 
-def test_owner_id_optional_at_construction():
-    """Constructing without owner_id leaves the owner unresolved (was 'placeholder');
-    the old owner_id= call site keeps working silently (Option 1 — doc-only depr)."""
-    import warnings
-
+def test_manager_for_returns_none_when_session_unbound():
+    """The single upstream gate: no bound auth → no manager → downstream Beacon no-ops."""
     adapter = _auth_adapter()
-    assert adapter._default_owner is None
     assert adapter.owner_id is None
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # any warning → failure, like the suite config
-        adapter = _auth_adapter(owner_id="dana@corp.com")
-    assert adapter.owner_id == "dana@corp.com"
-
-
-def test_manager_for_returns_none_when_owner_unresolved():
-    """The single upstream gate: no owner → no manager → downstream Beacon no-ops."""
-    adapter = _auth_adapter()  # owner_id None, real client present
     assert adapter._manager_for("sess-anon") is None
-    assert "sess-anon" not in adapter._managers  # nothing built/cached
+    assert not any(k[0] == "sess-anon" for k in adapter._managers)  # nothing built/cached
 
 
 @pytest.mark.asyncio
-async def test_get_context_no_ops_when_owner_unresolved():
+async def test_get_context_no_ops_when_session_unbound():
     """get_context returns None (not a crash, not a null-owner Beacon call)."""
     adapter = _auth_adapter()
 
@@ -1128,7 +1047,7 @@ async def test_get_context_no_ops_when_owner_unresolved():
 
 
 @pytest.mark.asyncio
-async def test_ensure_conversation_no_ops_when_owner_unresolved():
+async def test_ensure_conversation_no_ops_when_session_unbound():
     """Owner-less conversation-open must not build a manager or raise."""
     adapter = _auth_adapter()
 
@@ -1137,22 +1056,34 @@ async def test_ensure_conversation_no_ops_when_owner_unresolved():
         await adapter._ensure_conversation("sess-anon")
 
     await turn()  # must not raise
-    assert "sess-anon" not in adapter._managers
+    assert not any(k[0] == "sess-anon" for k in adapter._managers)
+
+
+@pytest.mark.asyncio
+async def test_unbound_turn_drops_records_with_a_warning(caplog):
+    adapter = _auth_adapter()
+    ctx = make_ctx("sess-anon")
+    adapter._on_before_model(ctx, make_llm_request("hi"))
+    with caplog.at_level("WARNING", logger="agentic_context_adk.adapter"):
+        await adapter._on_turn_end_async("sess-anon")
+    assert "no auth is bound" in caplog.text
+    assert adapter._managers == {}
 
 
 # ── W2b — hooks() / on_conversation_start ──────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_hook_binds_owner_at_conversation_open():
-    """on_conversation_start returning {owner_id} scopes the conversation from open."""
+async def test_hook_runs_at_conversation_open_and_its_owner_id_is_ignored():
+    """on_conversation_start sees the session and the bound owner; an owner_id
+    it returns doesn't change the owner (the bound auth's wins)."""
     adapter = _auth_adapter()
+    _bind(adapter, "s-hook", "bound@corp.com")
     seen = {}
 
     def on_start(session_id, ctx):
-        seen["session_id"] = session_id
-        seen["user_id"] = ctx.get("user_id")
-        return {"owner_id": "resolved@corp.com"}
+        seen.update(ctx)
+        return {"owner_id": "resolved@corp.com", "system_prompt_override": "P"}
 
     assert adapter.hooks(on_conversation_start=on_start) is adapter  # chainable
     cb = adapter.wrap_before_model()
@@ -1160,16 +1091,20 @@ async def test_hook_binds_owner_at_conversation_open():
 
     await cb(ctx, make_llm_request_with_config("BASE"))
 
-    assert seen == {"session_id": "s-hook", "user_id": "raw-123"}
-    assert adapter._session_owners["s-hook"] == "resolved@corp.com"
+    assert seen == {"session_id": "s-hook", "user_id": "raw-123", "current_owner": "bound@corp.com"}
+    assert adapter._owner_for_session("s-hook") == "bound@corp.com"
+    assert "owner_id" not in adapter._session_configs["s-hook"]
+    assert adapter._session_configs["s-hook"]["system_prompt_override"] == "P"
+    assert [k[1] for k in adapter._managers] == ["bound@corp.com"]
 
 
 @pytest.mark.asyncio
 async def test_hook_fires_once_per_conversation_not_per_turn():
     """The hook runs at conversation-open only — not on every subsequent turn."""
     adapter = _auth_adapter()
+    _bind(adapter, "s-once", "x@y.com")
     calls = []
-    adapter.hooks(on_conversation_start=lambda sid, ctx: calls.append(sid) or {"owner_id": "x@y.com"})
+    adapter.hooks(on_conversation_start=lambda sid, ctx: calls.append(sid) or {})
     cb = adapter.wrap_before_model()
     ctx = make_ctx("s-once")
 
@@ -1197,32 +1132,38 @@ async def test_hook_non_dict_return_is_ignored():
     cb = adapter.wrap_before_model()
 
     await cb(make_ctx("s-bad"), make_llm_request_with_config())  # must not raise
-    assert adapter._session_owners.get("s-bad") is None
+    assert adapter._session_configs.get("s-bad") is None
 
 
 # ── W2b — apply() imperative push ──────────────────────────────────────────────
 
 
-def test_apply_pre_seeds_owner_before_first_turn():
-    """apply() before any turn binds the owner map + arms the lifecycle."""
+def test_apply_owner_id_is_ignored_for_a_context_auth_session():
+    """The owner is the bound auth's xid: apply(owner_id=) never changes it."""
     adapter = _auth_adapter()
+    _bind(adapter, "s-preseed", "cust@corp.com")
     assert adapter.apply("s-preseed", owner_id="pre@corp.com") is adapter  # chainable
-    assert adapter._session_owners["s-preseed"] == "pre@corp.com"
-    # And a manager built for that session now carries the owner.
+    assert "owner_id" not in adapter._session_configs.get("s-preseed", {})
     mgr = adapter._manager_for("s-preseed")
-    assert mgr is not None and mgr._owner_id == "pre@corp.com"
+    assert mgr is not None and mgr._owner_id == "cust@corp.com"
+    # Unbound: ignored too (nothing to bind it to).
+    adapter.apply("s-unbound", owner_id="pre@corp.com")
+    assert adapter._manager_for("s-unbound") is None
 
 
 @pytest.mark.asyncio
-async def test_apply_seeded_owner_used_at_conversation_open():
-    """A pre-seeded owner scopes the conversation even with no hook registered."""
+async def test_apply_owner_id_must_match_a_signed_in_user():
     adapter = _auth_adapter()
-    adapter.apply("s-seed", owner_id="seed@corp.com")
-    cb = adapter.wrap_before_model()
-
-    await cb(make_ctx("s-seed"), make_llm_request_with_config())
-
-    assert adapter._session_owners["s-seed"] == "seed@corp.com"
+    alice = signed_in("alice-id")
+    register_auth(adapter, alice, *adapter._mock_clients)
+    await adapter.bind_auth("s-user", alice)
+    adapter.apply("s-user", owner_id="alice-id")  # her own id: accepted, ignored
+    with pytest.raises(ValueError, match="doesn't match the signed-in user"):
+        adapter.apply("s-user", owner_id="bob-id")
+    # A hook returning someone else's id is logged and dropped, not raised.
+    adapter._merge_session_config("s-user", {"owner_id": "bob-id", "k": 1})
+    assert adapter._session_configs["s-user"] == {"k": 1}
+    assert adapter._owner_for_session("s-user") == "alice-id"
 
 
 def test_apply_stores_unknown_overrides_verbatim():
@@ -1243,7 +1184,8 @@ def test_config_flag_falls_back_to_instance_default_outside_turn():
 async def test_per_conversation_inject_at_open_override():
     """A conversation can flip inject_at_open independent of the instance flag."""
     adapter = _auth_adapter(context_mode="manual")  # instance default: inject_at_open OFF
-    adapter.apply("s-auto", owner_id="u@c.com", inject_at_open=True)
+    _bind(adapter, "s-auto", "u@c.com")
+    adapter.apply("s-auto", inject_at_open=True)
 
     async def turn():
         _current_session_id.set("s-auto")
@@ -1266,7 +1208,8 @@ async def test_per_conversation_inject_at_open_override():
 async def test_system_prompt_override_replaces_base_instruction():
     """The override becomes the base system instruction for the conversation."""
     adapter = _auth_adapter()
-    adapter.apply("s-persona", owner_id="u@c.com", system_prompt_override="You are Nova, a billing specialist.")
+    _bind(adapter, "s-persona", "u@c.com")
+    adapter.apply("s-persona", system_prompt_override="You are Nova, a billing specialist.")
     cb = adapter.wrap_before_model()
     req = make_llm_request_with_config("ORIGINAL AGENT PROMPT")
 
@@ -1284,8 +1227,8 @@ async def test_system_prompt_override_lets_memory_layer_on_top():
     mgr = AsyncMock()
     mgr.create_session = AsyncMock()
     mgr.get_context = AsyncMock(return_value={"userContext": [{"entry": "plan=Pro"}]})
-    adapter._injected_mgr = mgr
-    adapter.apply("s-both", owner_id="u@c.com", system_prompt_override="PERSONA")
+    use_mock_manager(adapter, mgr)
+    adapter.apply("s-both", system_prompt_override="PERSONA")
     cb = adapter.wrap_before_model()
     req = make_llm_request_with_config("ORIGINAL")
 
@@ -1304,8 +1247,8 @@ async def test_system_prompt_override_idempotent_across_reentrant_before_model()
     mgr = AsyncMock()
     mgr.create_session = AsyncMock()
     mgr.get_context = AsyncMock(return_value={"userContext": [{"entry": "FACT"}]})
-    adapter._injected_mgr = mgr
-    adapter.apply("s-reentry", owner_id="u@c.com", system_prompt_override="PERSONA")
+    use_mock_manager(adapter, mgr)
+    adapter.apply("s-reentry", system_prompt_override="PERSONA")
     cb = adapter.wrap_before_model()
     ctx = make_ctx("s-reentry")
 
@@ -1333,7 +1276,7 @@ async def test_no_override_leaves_instruction_untouched():
     context_mode tests, not this one.
     """
     adapter = _auth_adapter(context_mode="manual")
-    adapter.apply("s-plain", owner_id="u@c.com")  # owner only, no override
+    _bind(adapter, "s-plain", "u@c.com")  # bound, no override
     cb = adapter.wrap_before_model()
     req = make_llm_request_with_config("AGENT PROMPT")
 
@@ -1342,87 +1285,195 @@ async def test_no_override_leaves_instruction_untouched():
     assert req.config.system_instruction == f"AGENT PROMPT\n\n[Available context packs]\n{{}}"
 
 
-# ── W3 — agent_api_key= constructor path (Context Builder demo wiring) ──────────
-#
-# The Context Builder front-end constructs the adapter with nothing but a
-# per-agent key: GoogleAdkAdapter(agent_id="agent1", agent_api_key="<key>").
-# These tests lock in that call shape against the shipped SDK: the kwarg must
-# build an ApiKeyAuth internally, honour secret_server_url / its env fallback,
-# yield to an explicit auth=, and do zero network I/O at construction (ApiKeyAuth
-# fetches the bundle lazily on the first token request). A dummy key is used
-# throughout — never a real Context Builder key literal.
+# ── Constructor: no credentials, no owner ─────────────────────────────────────
 
 
-def test_agent_api_key_matches_demo_call_shape():
-    """The exact demo call — agent_id + agent_api_key, no owner_id — constructs clean,
-    building an ApiKeyAuth internally (no wrapper needed)."""
-    from agentic_context import ApiKeyAuth
+class TestConstructor:
+    def test_minimal_constructor(self) -> None:
+        """Only agent_id: the adapter holds no credentials and opens nothing."""
+        adapter = GoogleAdkAdapter(agent_id="my-agent")
+        assert adapter.agent_id == "my-agent"
+        assert adapter.owner_id is None
+        assert adapter._managers == {} and adapter._users.live() == []
 
-    adapter = GoogleAdkAdapter(agent_id="agent1", agent_api_key="dummy-key")
-    assert adapter.agent_id == "agent1"
-    assert adapter.owner_id is None                 # per-conversation, not baked in
-    assert isinstance(adapter._auth, ApiKeyAuth)
-    assert adapter._auth._api_key == "dummy-key"
-
-
-@pytest.mark.parametrize(
-    "kwargs, expected",
-    [({"secret_server_url": "https://sm.example.com"}, "https://sm.example.com"), ({}, None)],
-    ids=["explicit-url", "omitted-url-env-fallback"],
-)
-def test_agent_api_key_secret_server_url(kwargs, expected):
-    """secret_server_url= is threaded into the ApiKeyAuth (not dropped).
-
-    Omitted → ApiKeyAuth normalises a falsy host to "" and reads
-    AGENTIC_CONTEXT_SECRET_SERVER_URL lazily on the first token fetch; either
-    way no host is baked in here (fail-closed if the env var is also unset).
-    """
-    adapter = GoogleAdkAdapter(agent_id="agent1", agent_api_key="dummy-key", **kwargs)
-    if expected is None:
-        assert not adapter._auth._secret_server_url
-    else:
-        assert adapter._auth._secret_server_url == expected
-
-
-def test_explicit_auth_takes_precedence_over_agent_api_key():
-    """auth= wins over agent_api_key= — an explicit instance is never overridden."""
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy", consumer_key="dummy",
-        subject="dummy@example.com", login_url="login.example.com",
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"owner_id": "o"},
+            {"auth": object()},
+            {"private_key": "k", "consumer_key": "c", "subject": "s", "login_url": "l"},
+            {"agent_api_key": "key"},
+            {"secret_server_url": "https://secrets.internal"},
+        ],
+        ids=["owner_id", "auth", "inline-credentials", "agent-api-key", "secret-server-url"],
     )
-    adapter = GoogleAdkAdapter(
-        agent_id="agent1",
-        auth=auth,
-        agent_api_key="dummy-key",   # ignored — auth= present
-    )
-    assert adapter._auth is auth
+    def test_constructor_takes_no_credentials_or_owner(self, kwargs) -> None:
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            GoogleAdkAdapter(agent_id="a", **kwargs)
+
+    def test_owner_id_is_read_only(self) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        with pytest.raises(AttributeError):
+            adapter.owner_id = "someone"  # type: ignore[misc]
+        assert not hasattr(adapter, "set_owner")
+        assert not hasattr(adapter, "make_start_session_tool")
+
+    def test_construction_does_no_network(self, monkeypatch) -> None:
+        import httpx
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("construction must not touch the network")
+
+        monkeypatch.setattr(httpx, "Client", _boom)
+        monkeypatch.setattr(httpx, "AsyncClient", _boom)
+        GoogleAdkAdapter(agent_id="agent1")  # must not raise
 
 
-def test_no_auth_and_no_key_still_raises():
-    """The fail-closed contract holds: nothing to authenticate with → ValueError."""
-    with pytest.raises(ValueError, match="requires auth"):
-        GoogleAdkAdapter(agent_id="agent1")
+# ── Per-call auth: bind_auth / auth= ─────────────────────────────────────────
 
 
-def test_agent_api_key_construction_does_no_network(monkeypatch):
-    """Construction is offline — ApiKeyAuth's bundle fetch is lazy, not at __init__.
+@pytest.fixture
+def mock_async_clients():
+    """Patch the clients a real auth's connection is built from (no network)."""
+    from unittest.mock import patch
 
-    Guard against a future regression that eagerly fetches: poison httpx so any
-    network attempt during construction would blow up loudly.
+    with patch("agentic_context._connections.AsyncIngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.AsyncRetrievalClient") as MockRetrieval:
+        ingestion = MagicMock()
+        for name in ("create_conversation", "create_session", "add_participants", "add_entries"):
+            setattr(ingestion, name, AsyncMock(return_value={}))
+        ingestion.close = AsyncMock(return_value=None)
+        MockIngestion.return_value = ingestion
+        retrieval = MagicMock()
+        retrieval.get_context = AsyncMock(return_value={"userContext": [{"entry": "FACT"}]})
+        retrieval.get_context_pack_list = AsyncMock(return_value={})
+        retrieval.get_system_prompt = AsyncMock(return_value=None)
+        retrieval.close = AsyncMock(return_value=None)
+        MockRetrieval.return_value = retrieval
+        yield {"ingestion": ingestion, "retrieval": retrieval, "Ingestion": MockIngestion}
+
+
+async def _turn(adapter: GoogleAdkAdapter, session_id: str, text: str = "hi") -> None:
+    """One ADK turn through the callbacks (before_model → final after_model).
+
+    Runs in its own task, as an ADK run does, so the turn's session
+    ContextVar doesn't leak into the caller.
     """
-    import httpx
+    async def run() -> None:
+        ctx = make_ctx(session_id)
+        await adapter.wrap_before_model()(ctx, make_llm_request_with_config("BASE"))
+        await adapter.wrap_after_model()(ctx, make_llm_response("done"))
 
-    def _boom(*args, **kwargs):
-        raise AssertionError("construction must not touch the network")
+    await _asyncio.create_task(run())
 
-    monkeypatch.setattr(httpx, "Client", _boom)
-    monkeypatch.setattr(httpx, "AsyncClient", _boom)
 
-    adapter = GoogleAdkAdapter(agent_id="agent1", agent_api_key="dummy-key")  # must not raise
-    from agentic_context import ApiKeyAuth
-    assert isinstance(adapter._auth, ApiKeyAuth)
+class TestAuth:
+    """Every Beacon call runs on a per-call auth; the owner comes from it."""
+
+    async def test_bind_auth_requires_auth(self) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        with pytest.raises(ValueError, match="auth= is required"):
+            await adapter.bind_auth("ses-1", None)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="auth= takes a UserContextAuth"):
+            await adapter.bind_auth("ses-1", object())  # type: ignore[arg-type]
+        await adapter.close()
+
+    @pytest.mark.parametrize(
+        "call",
+        [lambda a: a.get_context(), lambda a: a.add_participant("p")],
+        ids=["get_context", "add_participant"],
+    )
+    async def test_direct_calls_outside_a_turn_require_auth(self, mock_async_clients, call) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        with pytest.raises(ValueError, match="auth= is required"):
+            await call(adapter)
+        mock_async_clients["ingestion"].create_conversation.assert_not_called()
+        await adapter.close()
+
+    async def test_context_auth_owner_is_xid(self, mock_async_clients) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        auth = ctx_auth("cust-42")
+        await adapter.bind_auth("ses-1", auth)
+        kw = mock_async_clients["Ingestion"].call_args.kwargs
+        assert kw["auth"] is auth and kw["api_key"] == fake_token("cust-42")
+        assert kw["base_url"] == "https://beacon.test"
+        await _turn(adapter, "ses-1")
+        assert [k[1] for k in adapter._managers] == ["cust-42"]
+        entries = mock_async_clients["ingestion"].add_entries.await_args.kwargs
+        assert entries["owner_id"] == "cust-42"
+        assert auth.exchanges == 1
+        await adapter.close()
+
+    async def test_unbound_session_records_and_reads_nothing(self, mock_async_clients) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        await _turn(adapter, "ses-unbound")
+        mock_async_clients["ingestion"].create_session.assert_not_called()
+        mock_async_clients["ingestion"].add_entries.assert_not_called()
+        mock_async_clients["retrieval"].get_context.assert_not_called()
+        await adapter.close()
+
+    async def test_one_auth_serves_all_its_owners_sessions_until_released(
+        self, mock_async_clients,
+    ) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        auth = ctx_auth("cust-1")
+        await adapter.bind_auth("ses-1", auth)
+        await adapter.bind_auth("ses-2", auth)
+        await _turn(adapter, "ses-1")
+        await _turn(adapter, "ses-2")
+        assert auth.exchanges == 1  # one connection for both conversations
+        # end_session drops local state only; the auth stays usable.
+        await adapter.end_session("ses-1")
+        assert "ses-1" not in adapter._session_keys
+        await adapter.bind_auth("ses-3", auth)
+        assert auth.exchanges == 1
+        await adapter.release(auth)
+        assert adapter._managers == {}
+        with pytest.raises(RuntimeError, match="was released"):
+            await adapter.bind_auth("ses-4", auth)
+        with pytest.raises(RuntimeError, match="was released"):
+            await adapter.get_context(auth=auth)
+        # A session bound to the released auth records nothing.
+        mock_async_clients["ingestion"].add_entries.reset_mock()
+        await _turn(adapter, "ses-2")
+        mock_async_clients["ingestion"].add_entries.assert_not_called()
+        await adapter.close()
+
+    async def test_get_context_outside_a_turn_uses_the_owners_last_session(
+        self, mock_async_clients,
+    ) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        alice, bob = ctx_auth("alice"), ctx_auth("bob")
+        await adapter.bind_auth("ses-a1", alice)
+        await adapter.bind_auth("ses-b", bob)
+        await adapter.bind_auth("ses-a2", alice)
+        for sid in ("ses-a1", "ses-b", "ses-a2"):
+            await _turn(adapter, sid)
+        assert await adapter.get_context(auth=bob) == {"userContext": [{"entry": "FACT"}]}
+        assert mock_async_clients["retrieval"].get_context.await_args.args[:2] == ("ses-b", "bob")
+        await adapter.get_context(auth=alice)
+        assert mock_async_clients["retrieval"].get_context.await_args.args[:2] == ("ses-a2", "alice")
+        # An owner with no session yet: nothing to read.
+        assert await adapter.get_context(auth=ctx_auth("carol")) is None
+        await adapter.close()
+
+    async def test_user_context_auth_owner_is_the_user(self, mock_async_clients) -> None:
+        adapter = GoogleAdkAdapter(agent_id="a")
+        alice = signed_in("alice-id")
+        await adapter.bind_auth("ses-1", alice)
+        assert adapter._owner_for_session("ses-1") == "alice-id"
+        with pytest.raises(ValueError, match="doesn't match the signed-in user"):
+            adapter.apply("ses-1", owner_id="bob-id")
+        await adapter.close()
+
+    async def test_context_pack_instruction_without_auth_is_bundled_text(self) -> None:
+        from agentic_context import CONTEXT_PACK_INSTRUCTION
+
+        adapter = GoogleAdkAdapter(agent_id="a")
+        assert await adapter.get_context_pack_instruction("ses-1") == CONTEXT_PACK_INSTRUCTION
+        await adapter.close()
+        # Still bundled text after close (no connection is opened for it).
+        assert await adapter.get_context_pack_instruction("ses-1") == CONTEXT_PACK_INSTRUCTION
 
 
 # ── context_mode facade (2026-07-16 two-mode decision) ──────────────────────────
@@ -1434,33 +1485,18 @@ def test_agent_api_key_construction_does_no_network(monkeypatch):
 #   manual   → the adapter injects NOTHING; the developer owns the whole prompt.
 #
 # context_mode defaults to "auto" and always resolves to one of the two slugs.
-# The `session_manager=` seam is a pure auth-bypass for tests and no longer
-# forces any legacy behaviour — helpers that need "inject nothing" pin
-# context_mode="manual" explicitly.
+# Helpers that need "inject nothing" pin context_mode="manual" explicitly.
 
 from agentic_context_adk.adapter import _resolve_context_mode  # noqa: E402
 
 
 def _mode_adapter(context_mode, **kwargs) -> GoogleAdkAdapter:
-    """Auth-path adapter constructed via the context_mode facade (no session_manager).
+    """Adapter constructed via the context_mode facade, over mock HTTP.
 
-    Uses the auth path (a real per-session manager over mock HTTP) so the whole
+    Builds a real per-session manager once a session is bound, so the whole
     wrap_before_model cadence runs for real under the selected mode.
     """
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy", consumer_key="dummy",
-        subject="dummy@example.com", login_url="login.example.com",
-    )
-    adapter = GoogleAdkAdapter(agent_id="test-agent", auth=auth, context_mode=context_mode, **kwargs)
-    http = AsyncMock()
-    http.post = AsyncMock(return_value=_mock_response({}))
-    http.aclose = AsyncMock()
-    adapter._auth = None  # _ensure_clients no-op
-    adapter._client = AsyncIngestionClient(base_url="https://beacon.test", api_key="k", client=http)
-    adapter._retrieval = None
-    return adapter
+    return _auth_adapter(context_mode=context_mode, **kwargs)
 
 
 # --- pure resolver truth table (_resolve_context_mode) ---
@@ -1474,11 +1510,7 @@ def test_resolve_context_mode(slug, inject_at_open):
 
 
 def _construct_with_mode(mode):
-    from agentic_context import ContextAuth
-    auth = ContextAuth(
-        private_key="d", consumer_key="d", subject="d@e.com", login_url="login.e.com",
-    )
-    GoogleAdkAdapter(agent_id="a", auth=auth, context_mode=mode)
+    GoogleAdkAdapter(agent_id="a", context_mode=mode)
 
 
 @pytest.mark.parametrize(
@@ -1499,13 +1531,8 @@ def test_context_mode_bad_slug_raises(call):
 
 # --- construction resolution matrix (through the public surface) ---
 
-def _injected_mgr_adapter():
-    mgr = AsyncMock()
-    mgr.create_session = AsyncMock()
-    mgr.get_context = AsyncMock(return_value={"userContext": []})
-    return GoogleAdkAdapter(
-        agent_id="test-agent", owner_id="user@test.com", session_manager=mgr,
-    )
+def _user_only_adapter():
+    return GoogleAdkAdapter(agent_id="test-agent",)
 
 
 @pytest.mark.parametrize(
@@ -1513,14 +1540,12 @@ def _injected_mgr_adapter():
     [
         (lambda: _mode_adapter("auto"), "auto", True),
         (lambda: _mode_adapter("manual"), "manual", False),
-        # No context_mode, no session_manager → the meeting default: auto.
+        # No context_mode → the meeting default: auto.
         (_auth_adapter, "auto", True),
-        # The session_manager= seam no longer overrides the mode — bare stays auto.
-        # (Our shared helpers pin context_mode="manual" when they want "inject
-        # nothing"; an injected manager on its own carries the normal default.)
-        (_injected_mgr_adapter, "auto", True),
+        # An adapter with no default connection carries the same default.
+        (_user_only_adapter, "auto", True),
     ],
-    ids=["explicit-auto", "explicit-manual", "bare-default", "injected-manager-default"],
+    ids=["explicit-auto", "explicit-manual", "bare-default", "user-only-default"],
 )
 def test_construction_resolves_context_mode(make, mode, inject_at_open):
     adapter = make()
@@ -1536,16 +1561,13 @@ async def test_auto_mode_seeds_fast_at_open_only():
 
     Turn 1 (conversation-open) seeds fast profile context. Turn 2+ do not
     auto-inject — the agent drives all subsequent reads via the tool.
-
-    Also the only test of an owner-less adapter over an injected manager: with
-    no resolved owner, _manager_for must not clobber the manager's own owner.
     """
     adapter = _mode_adapter("auto")
     mgr = AsyncMock()
     mgr.create_session = AsyncMock()
     mgr.get_context = AsyncMock(return_value={"userContext": [{"entry": "plan=Pro"}]})
     mgr._owner_id = "mgr-owner@test.com"
-    adapter._injected_mgr = mgr
+    use_mock_manager(adapter, mgr, owner="mgr-owner@test.com")
     cb = adapter.wrap_before_model()
 
     # Turn 1 (open): fast seeded.
@@ -1657,7 +1679,7 @@ async def test_event_ids_are_deterministic_and_monotonic():
     tool_ctx = make_tool_ctx("s-det")
 
     adapter._on_before_model(ctx, make_llm_request("Create ticket"))
-    adapter._on_after_model(ctx, make_llm_response("thinking", is_tool_call=True))
+    await adapter._on_after_model_async(ctx, make_llm_response("thinking", is_tool_call=True))
     adapter._on_before_tool(make_tool("create_ticket"), {"title": "Bug"}, tool_ctx)
     adapter._on_after_tool(make_tool("create_ticket"), {}, tool_ctx, "ok")
 
@@ -1677,14 +1699,14 @@ async def test_event_ids_reproduce_on_fresh_adapter_replay():
     seq restarts at 0 for a new adapter, so the same event yields the same
     local id both times (event_id is not sent to Beacon).
     """
-    def run_once() -> list[str]:
+    async def run_once() -> list[str]:
         adapter, _ = make_adapter()
         ctx = make_ctx("s-replay")
         adapter._on_before_model(ctx, make_llm_request("hi"))
-        adapter._on_after_model(ctx, make_llm_response("thinking", is_tool_call=True))
+        await adapter._on_after_model_async(ctx, make_llm_response("thinking", is_tool_call=True))
         return [r.event_id for r in adapter._buffers["s-replay"]]
 
-    assert run_once() == run_once()
+    assert await run_once() == await run_once()
 
 
 def test_event_seq_is_per_session_independent():
@@ -1730,7 +1752,7 @@ async def test_new_invocation_id_after_aborted_turn_salvages_prior_buffer():
     # _on_after_model final → no turn-end).
     ctx1 = _ctx_with_invocation("s-abort", "inv-1")
     adapter._on_before_model(ctx1, make_llm_request("turn one"))
-    adapter._on_after_model(ctx1, make_llm_response("mid", is_tool_call=True))
+    await adapter._on_after_model_async(ctx1, make_llm_response("mid", is_tool_call=True))
     aborted_interaction = adapter._interaction_ids["s-abort"]
 
     # Turn 2 arrives with a NEW invocation_id → salvage turn 1 first.
@@ -1757,7 +1779,7 @@ async def test_salvaged_and_new_turn_event_ids_never_collide():
 
     ctx1 = _ctx_with_invocation("s-noclash", "inv-1")
     adapter._on_before_model(ctx1, make_llm_request("one"))  # msg-...-0
-    adapter._on_after_model(ctx1, make_llm_response("mid", is_tool_call=True))  # step-...-1
+    await adapter._on_after_model_async(ctx1, make_llm_response("mid", is_tool_call=True))  # step-...-1
 
     ctx2 = _ctx_with_invocation("s-noclash", "inv-2")
     adapter._on_before_model(ctx2, make_llm_request("two"))  # msg-...-2 (NOT reset to 0)
@@ -1771,21 +1793,13 @@ async def test_salvaged_and_new_turn_event_ids_never_collide():
 # Mirrors the ClaudeAdapter http_observer feature: an opt-in callback fired for
 # every Beacon HTTP call so a demo UI can render live traffic. These tests drive
 # the httpx event hooks directly with real httpx.Request/Response objects (no
-# network), plus the _ensure_clients / close() wiring with a mock auth.
+# network), plus the shared-client / close() wiring with a per-call auth.
 
 import httpx  # noqa: E402
 
 # Parity with Claude: consumers can type their observer via the package. The
 # import itself is the re-export check — it fails collection if HttpObserver goes.
 from agentic_context_adk import HttpObserver  # noqa: E402,F401
-
-
-def _fake_auth(token: str = "tok-123", base_url: str = "https://beacon.test"):
-    """Minimal ContextAuth-shaped mock: aget_token() + attach()."""
-    auth = MagicMock()
-    auth.aget_token = AsyncMock(return_value=(token, base_url))
-    auth.attach = MagicMock()
-    return auth
 
 
 async def _drive_hooks(adapter, request, response):
@@ -1801,7 +1815,7 @@ async def _drive_hooks(adapter, request, response):
 
 async def test_observer_emits_paired_request_response_with_matching_callid():
     events: list[dict] = []
-    adapter = GoogleAdkAdapter(agent_id="a", auth=_fake_auth(), http_observer=events.append)
+    adapter = GoogleAdkAdapter(agent_id="a", http_observer=events.append)
 
     req = httpx.Request("POST", "https://beacon.test/v1/ingest?token=SECRET",
                         content=b'{"entry":"hi"}')
@@ -1826,7 +1840,7 @@ async def test_observer_never_emits_headers_or_query_string():
     # CRITICAL privacy property: the bearer token lives in the Authorization
     # header and sometimes in query params — neither may reach the observer.
     events: list[dict] = []
-    adapter = GoogleAdkAdapter(agent_id="a", auth=_fake_auth(), http_observer=events.append)
+    adapter = GoogleAdkAdapter(agent_id="a", http_observer=events.append)
 
     req = httpx.Request(
         "GET", "https://beacon.test/v1/context?access_token=SECRET_TOKEN",
@@ -1851,7 +1865,7 @@ async def test_observer_may_be_async():
     async def async_obs(event: dict) -> None:
         events.append(event)
 
-    adapter = GoogleAdkAdapter(agent_id="a", auth=_fake_auth(), http_observer=async_obs)
+    adapter = GoogleAdkAdapter(agent_id="a", http_observer=async_obs)
     req = httpx.Request("POST", "https://beacon.test/x", content=b"{}")
     resp = httpx.Response(201, content=b"{}", request=req)
     await _drive_hooks(adapter, req, resp)
@@ -1866,7 +1880,7 @@ async def test_observer_that_raises_does_not_break_delivery():
     def boom(event: dict) -> None:
         raise RuntimeError("observer blew up")
 
-    adapter = GoogleAdkAdapter(agent_id="a", auth=_fake_auth(), http_observer=boom)
+    adapter = GoogleAdkAdapter(agent_id="a", http_observer=boom)
     req = httpx.Request("POST", "https://beacon.test/x", content=b"{}")
     resp = httpx.Response(200, content=b"{}", request=req)
     # Should not raise.
@@ -1893,126 +1907,87 @@ def test_decode_body_empty_json_and_truncation():
     assert capped.endswith("… (truncated)")
 
 
-@pytest.mark.asyncio
-async def test_ensure_clients_injects_observer_wired_httpx_clients():
-    # With an observer set, _ensure_clients builds its own httpx clients and
-    # injects them via client= (so _owns_client is False on the core clients),
-    # tracking them for close().
-    events: list[dict] = []
-    adapter = GoogleAdkAdapter(agent_id="a", auth=_fake_auth(), http_observer=events.append)
-
-    assert adapter._owned_http_clients == []  # nothing built pre-first-turn
-    await adapter._ensure_clients()
-
-    assert len(adapter._owned_http_clients) == 2
-    assert all(isinstance(c, httpx.AsyncClient) for c in adapter._owned_http_clients)
-    # The core clients were handed our clients → they do NOT own them.
-    assert adapter._client._owns_client is False
-    assert adapter._retrieval._owns_client is False
-
+async def test_every_auth_sends_through_one_observer_wired_http_client():
+    # Each auth's clients send through the adapter's one shared, cookie-free
+    # httpx client, and the observer's hooks are wired on it.
+    adapter = GoogleAdkAdapter(agent_id="a", http_observer=lambda e: None)
+    assert adapter._users._http is None  # nothing built before the first bind
+    await adapter.bind_auth("sa", ctx_auth("alice"))
+    await adapter.bind_auth("sb", ctx_auth("bob"))
+    http = adapter._users._http
+    assert isinstance(http, httpx.AsyncClient)
+    assert http.event_hooks["request"] and http.event_hooks["response"]
+    clients = [c for _, conn in adapter._users.live() for c in (conn.ingest, conn.retrieval)]
+    assert len(clients) == 4 and all(c._client._http is http for c in clients)
+    assert len(http.cookies.jar) == 0
     await adapter.close()
+    assert http.is_closed
 
 
-@pytest.mark.asyncio
-async def test_ensure_clients_no_observer_owns_its_clients():
-    # Regression / None path: without an observer, behaviour is unchanged — no
-    # injected clients, core clients build + own their own httpx client.
-    adapter = GoogleAdkAdapter(agent_id="a", auth=_fake_auth())  # no http_observer
-
-    await adapter._ensure_clients()
-
-    assert adapter._owned_http_clients == []
-    assert adapter._client._owns_client is True
-    assert adapter._retrieval._owns_client is True
-
+async def test_no_observer_shares_an_unhooked_http_client():
+    adapter = GoogleAdkAdapter(agent_id="a")  # no http_observer
+    await adapter.bind_auth("sa", ctx_auth("alice"))
+    http = adapter._users._http
+    assert not http.event_hooks["request"] and not http.event_hooks["response"]
     await adapter.close()
+    assert http.is_closed
 
 
-@pytest.mark.asyncio
-async def test_close_acloses_owned_http_clients():
-    adapter = GoogleAdkAdapter(agent_id="a", auth=_fake_auth(), http_observer=lambda e: None)
-    await adapter._ensure_clients()
-
-    owned = list(adapter._owned_http_clients)
-    assert len(owned) == 2
-
-    await adapter.close()
-
-    # Each injected client is actually closed, and the tracking list is cleared.
-    assert all(c.is_closed for c in owned)
-    assert adapter._owned_http_clients == []
-
-
-@pytest.mark.asyncio
-async def test_concurrent_first_turns_build_one_client_pair_no_leak():
-    # Regression: the adapter is a shared singleton; two users' first turns can
-    # interleave across the aget_token() await inside _ensure_clients. Only ONE
-    # client pair may be built (the lock + re-check serialises it), so the
-    # observer's injected httpx clients can't leak (untracked → never aclosed).
+async def test_concurrent_first_binds_of_one_auth_open_one_connection():
+    # Two first turns for one auth can interleave across the token exchange;
+    # only one connection may be opened (no leaked clients).
     import asyncio
 
-    # An auth whose aget_token suspends, widening the race window so both
-    # coroutines are guaranteed to pass the fast guard before either assigns.
-    auth = MagicMock()
-
-    async def _slow_token():
-        await asyncio.sleep(0.02)
-        return ("tok", "https://beacon.test")
-
-    auth.aget_token = AsyncMock(side_effect=_slow_token)
-    auth.attach = MagicMock()
-
-    adapter = GoogleAdkAdapter(agent_id="a", auth=auth, http_observer=lambda e: None)
-
-    await asyncio.gather(adapter._ensure_clients(), adapter._ensure_clients())
-
-    # aget_token ran exactly once; exactly one client pair is tracked.
-    assert auth.aget_token.await_count == 1
-    assert len(adapter._owned_http_clients) == 2
-    first_client = adapter._client
-
-    # A subsequent call is a no-op (fast guard) — no rebuild.
-    await adapter._ensure_clients()
-    assert adapter._client is first_client
-    assert len(adapter._owned_http_clients) == 2
-
+    adapter = GoogleAdkAdapter(agent_id="a", http_observer=lambda e: None)
+    auth = ctx_auth("alice")
+    await asyncio.gather(adapter.bind_auth("s1", auth), adapter.bind_auth("s2", auth))
+    assert auth.exchanges == 1
+    assert len(adapter._users.live()) == 1
+    assert adapter._session_keys["s1"] == adapter._session_keys["s2"]
     await adapter.close()
+
+
+def _mock_conn(adapter: GoogleAdkAdapter):
+    """The mock connection ``make_adapter`` registered."""
+    (slot,) = adapter._users._by_key.values()
+    return slot.conn
+
 
 @pytest.mark.asyncio
 async def test_context_pack_list_injected_at_conversation_open():
     adapter, _ = _adapter_with_mock_mgr()  # context_mode="manual"
-    adapter._retrieval = AsyncMock()
-    adapter._retrieval.get_context_pack_list = AsyncMock(
+    _mock_conn(adapter).retrieval = AsyncMock()
+    _mock_conn(adapter).retrieval.get_context_pack_list = AsyncMock(
         return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]}
     )
     cb = adapter.wrap_before_model()
     req = make_llm_request_with_config("BASE PROMPT")
     await cb(make_ctx("s-pack-open"), req)
 
-    adapter._retrieval.get_context_pack_list.assert_awaited_once_with(
+    _mock_conn(adapter).retrieval.get_context_pack_list.assert_awaited_once_with(
         agent_id="test-agent"
     )
     assert "[Available context packs]" in req.config.system_instruction
     assert "PlanRules" in req.config.system_instruction
     assert "BASE PROMPT" in req.config.system_instruction
-    assert adapter._allowed_pack_ids == {"PlanRules"}
+    assert adapter._pack_catalog.ids == {"PlanRules"}
 
 
 @pytest.mark.asyncio
 async def test_context_pack_list_fetched_once_not_on_later_turns():
     adapter, _ = _adapter_with_mock_mgr()
-    adapter._retrieval = AsyncMock()
-    adapter._retrieval.get_context_pack_list = AsyncMock(
+    _mock_conn(adapter).retrieval = AsyncMock()
+    _mock_conn(adapter).retrieval.get_context_pack_list = AsyncMock(
         return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]}
     )
     cb = adapter.wrap_before_model()
 
     await cb(make_ctx("s-pack-cadence"), make_llm_request_with_config("BASE PROMPT"))
-    adapter._retrieval.get_context_pack_list.assert_awaited_once()
+    _mock_conn(adapter).retrieval.get_context_pack_list.assert_awaited_once()
 
     req2 = make_llm_request_with_config("BASE PROMPT")
     await cb(make_ctx("s-pack-cadence"), req2)
-    adapter._retrieval.get_context_pack_list.assert_awaited_once()  # still once
+    _mock_conn(adapter).retrieval.get_context_pack_list.assert_awaited_once()  # still once
     assert "[Available context packs]" in req2.config.system_instruction
     assert "PlanRules" in req2.config.system_instruction
     assert req2.config.system_instruction.count("[Available context packs]\n") == 1
@@ -2021,40 +1996,40 @@ async def test_context_pack_list_fetched_once_not_on_later_turns():
 @pytest.mark.asyncio
 async def test_context_pack_list_refetched_on_new_session():
     adapter, _ = _adapter_with_mock_mgr()
-    adapter._retrieval = AsyncMock()
-    adapter._retrieval.get_context_pack_list = AsyncMock(
+    _mock_conn(adapter).retrieval = AsyncMock()
+    _mock_conn(adapter).retrieval.get_context_pack_list = AsyncMock(
         return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]}
     )
     cb = adapter.wrap_before_model()
 
     await cb(make_ctx("s-pack-a"), make_llm_request_with_config("BASE PROMPT"))
-    adapter._retrieval.get_context_pack_list.assert_awaited_once()
+    _mock_conn(adapter).retrieval.get_context_pack_list.assert_awaited_once()
 
     req_b = make_llm_request_with_config("BASE PROMPT")
     await cb(make_ctx("s-pack-b"), req_b)
-    assert adapter._retrieval.get_context_pack_list.await_count == 2
+    assert _mock_conn(adapter).retrieval.get_context_pack_list.await_count == 2
     assert "[Available context packs]" in req_b.config.system_instruction
 
 
 @pytest.mark.asyncio
 async def test_context_pack_list_fetch_failure_degrades_silently():
     adapter, _ = _adapter_with_mock_mgr()
-    adapter._retrieval = AsyncMock()
-    adapter._retrieval.get_context_pack_list = AsyncMock(side_effect=RuntimeError("down"))
+    _mock_conn(adapter).retrieval = AsyncMock()
+    _mock_conn(adapter).retrieval.get_context_pack_list = AsyncMock(side_effect=RuntimeError("down"))
     cb = adapter.wrap_before_model()
     req = make_llm_request_with_config("BASE PROMPT")
 
     await cb(make_ctx("s-pack-fail"), req)  # must not raise
 
     assert req.config.system_instruction == f"BASE PROMPT\n\n[Available context packs]\n{{}}"
-    assert adapter._allowed_pack_ids == set()
+    assert adapter._pack_catalog.ids == set()
 
 
 @pytest.mark.asyncio
 async def test_context_pack_list_not_duplicated_on_tool_reentry():
     adapter, _ = _adapter_with_mock_mgr()
-    adapter._retrieval = AsyncMock()
-    adapter._retrieval.get_context_pack_list = AsyncMock(
+    _mock_conn(adapter).retrieval = AsyncMock()
+    _mock_conn(adapter).retrieval.get_context_pack_list = AsyncMock(
         return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]}
     )
     cb = adapter.wrap_before_model()
@@ -2069,9 +2044,9 @@ async def test_context_pack_list_not_duplicated_on_tool_reentry():
 
 @pytest.mark.asyncio
 async def test_context_pack_list_no_retrieval_client_is_noop():
-    """Manager-injection with no owned retrieval client (self._retrieval is None)."""
+    """A connection with no retrieval client."""
     adapter, _ = _adapter_with_mock_mgr()
-    assert adapter._retrieval is None
+    assert _mock_conn(adapter).retrieval is None
     cb = adapter.wrap_before_model()
     req = make_llm_request_with_config("BASE PROMPT")
 

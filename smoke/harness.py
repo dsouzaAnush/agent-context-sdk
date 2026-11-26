@@ -109,22 +109,30 @@ def new_session_id(adapter: str) -> str:
 # ─── Offline auth double ──────────────────────────────────────────────
 
 
-class FakeAuth:
-    """Duck-typed ContextAuth: fixed token + base_url, no network."""
+def fake_auth(owner_id: str = OWNER_ID, agent_id: str = AGENT_ID) -> Any:
+    """A real ``ContextAuth`` (owner = ``xid``) whose exchange is faked.
 
-    default_owner_type = "individual"
+    Adapters only accept real per-call auths, so the double is a genuine
+    ``ContextAuth`` with ``get_token`` / ``aget_token`` returning the fixed
+    offline token and base URL; nothing touches the network.
+    """
+    from agentic_context import ContextAuth
 
-    def get_token(self) -> tuple[str, str]:
+    auth = ContextAuth(
+        private_key="-----BEGIN PRIVATE KEY-----\nMIIsmoke\n-----END PRIVATE KEY-----",
+        consumer_key="smoke", subject="svc@smoke.invalid", login_url="login.salesforce.com",
+        aid=agent_id, xid=owner_id,
+    )
+
+    def get_token() -> tuple[str, str]:
         return FAKE_TOKEN, BASE_URL
 
-    async def aget_token(self) -> tuple[str, str]:
-        return self.get_token()
+    async def aget_token() -> tuple[str, str]:
+        return get_token()
 
-    def invalidate(self) -> None:
-        pass
-
-    def attach(self, client: Any) -> None:
-        pass  # the token never rotates, so attached clients need no refresh
+    auth.get_token = get_token  # type: ignore[method-assign]
+    auth.aget_token = aget_token  # type: ignore[method-assign]
+    return auth
 
 
 # ─── Beacon traffic capture ───────────────────────────────────────────
@@ -680,6 +688,9 @@ def require_env(env: Mapping[str, str], *names: str) -> dict[str, str]:
 
 @dataclass
 class LiveConfig:
+    """Live-tier auth. ``auth`` (``ContextAuth`` or ``UserContextAuth``) is
+    passed per call; adapters are built without credentials."""
+
     auth: Any
     agent_id: str
     owner_id: str
@@ -726,7 +737,8 @@ def build_live_config(env: Mapping[str, str] = os.environ) -> LiveConfig:
             auth.get_token()
         except ReauthRequired:
             pytest.skip("cached refresh token was revoked; re-run an examples/ demo to log in")
-        owner_id = env.get("BEACON_OWNER_ID") or auth.user_id
+        # A signed-in user's turns are always owned by that user.
+        owner_id = auth.user_id
 
     return LiveConfig(auth=auth, agent_id=agent_id, owner_id=owner_id)
 

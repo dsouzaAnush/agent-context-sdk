@@ -9,11 +9,11 @@ adapter's policy-driven fetch already seeded into ``_SHARED_POLICY_STATE``.
 It does NOT issue a ``GET /context`` of its own, so a reflexive model calling
 the tool every turn costs zero extra Beacon traffic.
 
-Session identity is resolved from the per-invocation ``RunnableConfig``
-(``configurable.thread_id`` == ``session_id``), so the tool is invoked here via
-``tool.ainvoke({}, config={"configurable": {"thread_id": sid}})`` — the same
-path LangGraph's ToolNode/bind_tools use — with ``_last_session_id`` as a
-best-effort fallback for direct invocation.
+Session, owner and connection are resolved only from the per-invocation
+``RunnableConfig`` that ``stream()`` stamps (``thread_id`` + private owner and
+connection keys), so the tool is invoked here via ``tool.ainvoke({},
+config=tool_config(sid, OWNER))`` — the same path LangGraph's ToolNode uses.
+Without that config the tool serves nothing.
 
 The autouse ``_reset_shared_policy_state`` fixture (conftest) clears the
 process-shared policy cache between cases.
@@ -33,7 +33,10 @@ from langchain_core.tools import BaseTool, StructuredTool
 
 from agentic_context_langgraph import LangGraphAdapter
 
-from .conftest import BASE_URL, _build_graph, mock_beacon_endpoints
+from ._auth import AUTH, as_owner
+from .conftest import BASE_URL, _build_graph, mock_beacon_endpoints, tool_config, use_mock_connection
+
+OWNER = "u@o.com"
 
 _ADAPTER_LOGGER = "agentic_context_langgraph.adapter"
 
@@ -43,13 +46,13 @@ def _make_adapter(**overrides: Any) -> LangGraphAdapter:
     kwargs: dict[str, Any] = {
         "graph": _build_graph(),
         "agent_id": "bot",
-        "owner_id": "u@o.com",
-        "api_key": "tok",
-        "base_url": BASE_URL,
         "dataspace": "default",
     }
     kwargs.update(overrides)
-    return LangGraphAdapter(**kwargs)
+    adapter = LangGraphAdapter(**kwargs)
+    # The tool reads the owner + connection stream() stamps into the run config.
+    use_mock_connection(adapter, AsyncMock(), auth=as_owner(OWNER))
+    return adapter
 
 
 def _seed_cache(
@@ -61,7 +64,7 @@ def _seed_cache(
 ) -> None:
     """Seed the process-shared policy state as if the policy fetch had run."""
     cls = type(adapter)
-    key = (owner, adapter.agent_id, sid)
+    key = adapter._policy_key(sid, owner)
     with cls._SHARED_POLICY_LOCK:
         cls._SHARED_POLICY_STATE[key] = {
             "last_payload": payload,
@@ -73,8 +76,7 @@ def _seed_cache(
 
 async def _invoke(tool: StructuredTool, *, sid: str | None = "ses-1") -> Any:
     """Invoke the tool the way ToolNode/bind_tools does — zero args, config carries thread_id."""
-    config = {"configurable": {"thread_id": sid}} if sid is not None else {}
-    return await tool.ainvoke({}, config=config)
+    return await tool.ainvoke({}, config=tool_config(sid, OWNER))
 
 
 # ─── tool shape + docstring ──────────────────────────────────────────
@@ -148,8 +150,7 @@ async def test_manual_mode_cache_miss_falls_through_to_get_context() -> None:
     client = AsyncMock()
     fetched = {"userContext": [{"entry": "from-server"}]}
     client.get_context = AsyncMock(return_value=fetched)
-    adapter._owned_retrieval_client = client
-    adapter._session_owner["ses-1"] = "u@o.com"
+    use_mock_connection(adapter, client, auth=as_owner(OWNER))
     tool = adapter.make_context_retrieval_tool()
 
     result = await _invoke(tool, sid="ses-1")
@@ -173,8 +174,7 @@ async def test_auto_mode_cache_miss_does_not_fall_through() -> None:
     adapter = _make_adapter(context_mode="auto")
     client = AsyncMock()
     client.get_context = AsyncMock(return_value={"userContext": [{"entry": "x"}]})
-    adapter._owned_retrieval_client = client
-    adapter._session_owner["ses-1"] = "u@o.com"
+    use_mock_connection(adapter, client, auth=as_owner(OWNER))
     tool = adapter.make_context_retrieval_tool()
 
     result = await _invoke(tool, sid="ses-1")
@@ -190,7 +190,7 @@ async def test_manual_mode_prefers_cache_when_seeded() -> None:
     adapter = _make_adapter(context_mode="manual")
     client = AsyncMock()
     client.get_context = AsyncMock(return_value={"userContext": [{"entry": "server"}]})
-    adapter._owned_retrieval_client = client
+    use_mock_connection(adapter, client, auth=as_owner(OWNER))
     _seed_cache(
         adapter,
         owner="u@o.com",
@@ -210,8 +210,7 @@ async def test_manual_mode_fallback_failure_degrades_to_empty() -> None:
     adapter = _make_adapter(context_mode="manual")
     client = AsyncMock()
     client.get_context = AsyncMock(side_effect=httpx.ConnectError("boom"))
-    adapter._owned_retrieval_client = client
-    adapter._session_owner["ses-1"] = "u@o.com"
+    use_mock_connection(adapter, client, auth=as_owner(OWNER))
     tool = adapter.make_context_retrieval_tool()
 
     assert await _invoke(tool, sid="ses-1") == {"userContext": []}
@@ -237,30 +236,47 @@ async def test_tool_return_is_isolated_from_shared_cache() -> None:
 # ─── session_id resolution ───────────────────────────────────────────
 
 
-async def test_sid_falls_back_to_last_session_id() -> None:
-    """No thread_id in config → fall back to the adapter's _last_session_id."""
+async def test_no_thread_id_never_reads_another_session() -> None:
+    """No thread_id in config → empty, even if another session is cached."""
     adapter = _make_adapter()
-    adapter._last_session_id = "ses-fallback"
     _seed_cache(
         adapter,
-        owner="u@o.com",
-        sid="ses-fallback",
+        owner=OWNER,
+        sid="ses-other",
         payload={"userContext": [{"entry": "x"}]},
     )
     tool = adapter.make_context_retrieval_tool()
 
-    result = await _invoke(tool, sid=None)  # no thread_id in config
-
-    assert result == {"userContext": [{"entry": "x"}]}
+    assert await _invoke(tool, sid=None) == {"userContext": []}
 
 
-async def test_no_sid_anywhere_returns_empty() -> None:
-    """No config thread_id and no _last_session_id → empty, no raise."""
-    adapter = _make_adapter()
-    adapter._last_session_id = None
+@pytest.mark.parametrize(
+    "configurable",
+    [
+        {"thread_id": "ses-1"},
+        {"thread_id": "ses-1", "agentic_owner_id": OWNER},
+        {"thread_id": "ses-1", "agentic_conn": "user-mock-u@o.com"},
+        {"thread_id": "ses-1", "agentic_owner_id": OWNER, "agentic_conn": "user-unknown"},
+    ],
+    ids=["no-owner-no-conn", "owner-no-conn", "conn-no-owner", "unknown-conn"],
+)
+async def test_tool_outside_stream_serves_nothing(configurable: dict[str, Any]) -> None:
+    """Owner and connection come only from the run config stream() stamps.
+
+    A tool invoked without both (outside stream(), or with a released/unknown
+    connection) must not serve anyone's cached context.
+    """
+    adapter = _make_adapter(context_mode="manual")
+    client = AsyncMock()
+    client.get_context = AsyncMock(return_value={"userContext": [{"entry": "server"}]})
+    use_mock_connection(adapter, client, auth=as_owner(OWNER))
+    _seed_cache(adapter, owner=OWNER, sid="ses-1", payload={"userContext": [{"entry": "secret"}]})
     tool = adapter.make_context_retrieval_tool()
 
-    assert await _invoke(tool, sid=None) == {"userContext": []}
+    result = await tool.ainvoke({}, config={"configurable": configurable})
+
+    assert result == {"userContext": []}
+    client.get_context.assert_not_awaited()
 
 
 # ─── audit logging ───────────────────────────────────────────────────
@@ -358,14 +374,11 @@ async def test_recall_tool_instruction_prepended_ahead_of_context_in_stream(
     adapter = LangGraphAdapter(
         graph=graph,
         agent_id="bot",
-        owner_id="user-1",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
         context_mode="auto",
     )
     async with adapter:
-        async for _ in adapter.stream("hi", "ses-1"):
+        async for _ in adapter.stream("hi", "ses-1", auth=AUTH):
             pass
 
     system_msgs = [

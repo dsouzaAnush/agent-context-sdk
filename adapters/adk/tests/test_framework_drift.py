@@ -161,7 +161,7 @@ def test_apply_system_prompt_override_survives_attribute_error(caplog):
 @pytest.mark.asyncio
 async def test_ensure_conversation_survives_attribute_error(caplog):
     adapter, _ = make_adapter()
-    adapter._injected_mgr.create_session = AsyncMock(
+    adapter._manager_for("sess-1").create_session = AsyncMock(
         side_effect=AttributeError("no attribute 'create_session'")
     )
 

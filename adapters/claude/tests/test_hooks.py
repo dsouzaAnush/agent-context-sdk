@@ -2,9 +2,9 @@
 # All rights reserved.
 # For full license text, see the LICENSE.txt file
 
-"""Tests for ClaudeAdapter.hooks() method.
+"""Tests for ClaudeAdapter.hooks(auth=AUTH) method.
 
-Verifies that adapter.hooks(session_id, owner_id) returns a proper
+Verifies that adapter.hooks(session_id, owner_id, auth=AUTH) returns a proper
 Claude Agent SDK hooks dict with UserPromptSubmit and Stop callbacks.
 """
 from __future__ import annotations
@@ -40,17 +40,13 @@ if "claude_agent_sdk" not in sys.modules:
 from agentic_context import CONTEXT_PACK_INSTRUCTION
 from agentic_context_claude import ClaudeAdapter
 
+from ._auth import ctx_auth, signed_in  # noqa: F401
+
+# One end user (owner = xid) for the tests that don't care which.
+AUTH = ctx_auth("user-001")
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
-# Inline credentials used across adapter constructions. The static
-# base_url/api_key path is gone — the adapter always builds a ContextAuth, so
-# the fixtures patch it and fake the JWT → CDP exchange (no network).
-CREDS = {
-    "private_key": "-----BEGIN PRIVATE KEY-----\nMIIfake\n-----END PRIVATE KEY-----",
-    "consumer_key": "3MVG.test",
-    "subject": "user@org.com",
-    "login_url": "login.salesforce.com",
-}
 FAKE_TOKEN = "test-key"
 FAKE_BASE_URL = "https://beacon.test"
 
@@ -58,12 +54,8 @@ FAKE_BASE_URL = "https://beacon.test"
 @pytest.fixture
 def mock_async_clients():
     """Mock async clients + faked ContextAuth exchange."""
-    with patch("agentic_context_claude.adapter.AsyncIngestionClient") as MockIngestion, \
-         patch("agentic_context_claude.adapter.AsyncRetrievalClient") as MockRetrieval, \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = (FAKE_TOKEN, FAKE_BASE_URL)
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.AsyncIngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.AsyncRetrievalClient") as MockRetrieval:
         ingestion = MagicMock()
         ingestion.create_conversation = AsyncMock(return_value={})
         ingestion.create_session = AsyncMock(return_value={})
@@ -93,12 +85,8 @@ def mock_async_clients():
 @pytest.fixture
 def mock_sync_clients():
     """Mock sync clients + faked ContextAuth exchange."""
-    with patch("agentic_context_claude.adapter.IngestionClient") as MockIngestion, \
-         patch("agentic_context_claude.adapter.RetrievalClient") as MockRetrieval, \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = (FAKE_TOKEN, FAKE_BASE_URL)
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.IngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.RetrievalClient") as MockRetrieval:
         ingestion = MagicMock()
         ingestion.create_conversation.return_value = {}
         ingestion.create_session.return_value = {}
@@ -159,7 +147,7 @@ def _end_turn(adapter, conversation_id="sdk-ses"):
 
 def _adapter(clients, **overrides):
     kwargs = dict(
-        agent_id="agent-test", owner_id="user-001", **CREDS, use_async=clients["use_async"],
+        agent_id="agent-test", use_async=clients["use_async"],
     )
     kwargs.update(overrides)
     return ClaudeAdapter(**kwargs)
@@ -184,12 +172,10 @@ class TestHooksStructure:
 
         adapter = ClaudeAdapter(
             agent_id="agent-test",
-            owner_id="user-001",
-            **CREDS,
             use_async=True,
         )
 
-        hooks = adapter.hooks("conv-hooks", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-hooks", "user-001", inject_context_pack_instruction=False, auth=AUTH)
 
         assert set(hooks) == {"UserPromptSubmit", "Stop", "PreCompact"}
         for key in ("UserPromptSubmit", "Stop", "PreCompact"):
@@ -203,7 +189,7 @@ class TestHooksStructure:
     def test_hook_callbacks_match_adapter_mode(self, clients):
         adapter = _adapter(clients)
 
-        hooks = adapter.hooks("conv-hooks", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-hooks", "user-001", inject_context_pack_instruction=False, auth=AUTH)
 
         for key in ("UserPromptSubmit", "Stop"):
             callback = hooks[key][0].hooks[0]
@@ -229,7 +215,7 @@ class TestUserPromptSubmit:
         })
         adapter = _adapter(clients, context_mode="auto")  # seeds fast context at conversation-open
 
-        hooks = adapter.hooks("conv-ctx", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-ctx", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["UserPromptSubmit"][0].hooks[0]
 
         # Simulate Claude Agent SDK calling the hook
@@ -271,12 +257,10 @@ class TestUserPromptSubmit:
 
         adapter = ClaudeAdapter(
             agent_id="agent-test",
-            owner_id="user-001",
-            **CREDS,
             use_async=True,
         )
 
-        hooks = adapter.hooks("conv-no-ctx", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-no-ctx", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["UserPromptSubmit"][0].hooks[0]
 
         result = await callback(
@@ -291,8 +275,6 @@ class TestUserPromptSubmit:
     async def test_custom_context_formatter(self, mock_async_clients):
         adapter = ClaudeAdapter(
             agent_id="agent-test",
-            owner_id="user-001",
-            **CREDS,
             use_async=True,
         )
 
@@ -305,6 +287,7 @@ class TestUserPromptSubmit:
         hooks = adapter.hooks(
             "conv-fmt", "user-001", context_formatter=custom_formatter,
             inject_context_pack_instruction=False,
+            auth=AUTH,
         )
         callback = hooks["UserPromptSubmit"][0].hooks[0]
 
@@ -326,7 +309,7 @@ class TestContextPackListInjection:
             "contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]
         })
         adapter = _adapter(clients, context_mode="manual")
-        hooks = adapter.hooks("conv-pack", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-pack", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["UserPromptSubmit"][0].hooks[0]
 
         result = await _run(_prompt(callback))
@@ -339,7 +322,7 @@ class TestContextPackListInjection:
         ctx_str = result["hookSpecificOutput"]["additionalContext"]
         assert "[Available context packs]" in ctx_str
         assert "PlanRules" in ctx_str
-        assert adapter._allowed_pack_ids == {"PlanRules"}
+        assert adapter._pack_catalog.pack_ids == {"PlanRules"}
 
     @pytest.mark.asyncio
     async def test_catalog_fetched_once_not_on_later_turns(self, clients):
@@ -347,7 +330,7 @@ class TestContextPackListInjection:
             "contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]
         })
         adapter = _adapter(clients, context_mode="manual")
-        hooks = adapter.hooks("conv-pack-2", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-pack-2", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["UserPromptSubmit"][0].hooks[0]
         pack_list = clients["retrieval"].get_context_pack_list
 
@@ -365,8 +348,8 @@ class TestContextPackListInjection:
             "contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]
         })
         adapter = _adapter(clients, context_mode="manual")
-        cb_a = adapter.hooks("conv-pack-a", "user-001", inject_context_pack_instruction=False)["UserPromptSubmit"][0].hooks[0]
-        cb_b = adapter.hooks("conv-pack-b", "user-001", inject_context_pack_instruction=False)["UserPromptSubmit"][0].hooks[0]
+        cb_a = adapter.hooks("conv-pack-a", "user-001", inject_context_pack_instruction=False, auth=AUTH)["UserPromptSubmit"][0].hooks[0]
+        cb_b = adapter.hooks("conv-pack-b", "user-001", inject_context_pack_instruction=False, auth=AUTH)["UserPromptSubmit"][0].hooks[0]
         pack_list = clients["retrieval"].get_context_pack_list
 
         await _run(_prompt(cb_a))
@@ -378,7 +361,7 @@ class TestContextPackListInjection:
     async def test_catalog_fetch_failure_degrades_silently(self, clients):
         _stub(clients, "get_context_pack_list", side_effect=RuntimeError("down"))
         adapter = _adapter(clients, context_mode="manual")
-        hooks = adapter.hooks("conv-pack-3", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-pack-3", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["UserPromptSubmit"][0].hooks[0]
         pack_list = clients["retrieval"].get_context_pack_list
 
@@ -389,7 +372,7 @@ class TestContextPackListInjection:
         _end_turn(adapter)
         assert await _run(_prompt(callback)) == {}  # already in this conversation's history
         assert _fetches(pack_list) == 0
-        assert adapter._allowed_context_pack_list == "[Available context packs]\n{}"
+        assert adapter._pack_catalog.pack_list == "[Available context packs]\n{}"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -398,7 +381,7 @@ class TestContextPackListInjection:
     async def test_empty_catalog_does_not_refetch(self, clients, catalog):
         _stub(clients, "get_context_pack_list", return_value=catalog)
         adapter = _adapter(clients, context_mode="manual")
-        hooks = adapter.hooks("conv-pack-none", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-pack-none", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["UserPromptSubmit"][0].hooks[0]
         pack_list = clients["retrieval"].get_context_pack_list
 
@@ -407,7 +390,7 @@ class TestContextPackListInjection:
         _end_turn(adapter)
         assert await _run(_prompt(callback)) == {}  # already in this conversation's history
         assert _fetches(pack_list) == 1
-        assert adapter._allowed_context_pack_list == "[Available context packs]\n{}"
+        assert adapter._pack_catalog.pack_list == "[Available context packs]\n{}"
 
 
 # ─── Stop Hook ────────────────────────────────────────────────────────────────
@@ -420,7 +403,7 @@ class TestStopHook:
     async def test_calls_push_with_input_data(self, clients):
         adapter = _adapter(clients)
 
-        hooks = adapter.hooks("conv-stop", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-stop", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["Stop"][0].hooks[0]
 
         input_data = {
@@ -443,12 +426,10 @@ class TestStopHook:
     async def test_no_op_without_transcript_path(self, mock_async_clients):
         adapter = ClaudeAdapter(
             agent_id="agent-test",
-            owner_id="user-001",
-            **CREDS,
             use_async=True,
         )
 
-        hooks = adapter.hooks("conv-stop-noop", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-stop-noop", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["Stop"][0].hooks[0]
 
         input_data = {
@@ -464,16 +445,12 @@ class TestStopHook:
     @pytest.mark.asyncio
     async def test_user_message_attributed_to_per_session_owner(self, mock_async_clients):
         # A shared, multi-user adapter must stamp each user's transcript with
-        # THAT user's owner_id — never the process-wide constructor default.
-        adapter = ClaudeAdapter(
-            agent_id="agent-test",
-            # constructor owner is only a fallback for single-user usage
-            owner_id="fallback-owner",
-            **CREDS,
-            use_async=True,
+        # THAT user's owner (the auth's xid).
+        adapter = ClaudeAdapter(agent_id="agent-test", use_async=True)
+        hooks = adapter.hooks(
+            "conv-attr", inject_context_pack_instruction=False,
+            auth=ctx_auth("alice@corp.com"),
         )
-        # Wire the session for a specific end-user (as a multi-user app does).
-        hooks = adapter.hooks("conv-attr", owner_id="alice@corp.com", inject_context_pack_instruction=False)
         callback = hooks["Stop"][0].hooks[0]
 
         await callback(
@@ -497,8 +474,6 @@ class TestStopHook:
         user_msgs = [e for e in entries if e["type"] == "user_message"]
         assert user_msgs, "fixture should contain a user message"
         assert all(e["participantId"] == "alice@corp.com" for e in user_msgs)
-        # constructor default ("default") must NOT leak onto the entries
-        assert all(e["participantId"] != "default" for e in user_msgs)
 
     @pytest.mark.asyncio
     async def test_handles_push_error_gracefully(self, mock_async_clients):
@@ -509,12 +484,10 @@ class TestStopHook:
 
         adapter = ClaudeAdapter(
             agent_id="agent-test",
-            owner_id="user-001",
-            **CREDS,
             use_async=True,
         )
 
-        hooks = adapter.hooks("conv-stop-err", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-stop-err", "user-001", inject_context_pack_instruction=False, auth=AUTH)
         callback = hooks["Stop"][0].hooks[0]
 
         input_data = {
@@ -556,20 +529,20 @@ class TestMemoryModeCadence:
         ids=["default-is-auto", "spelling-normalized"],
     )
     def test_resolved_mode(self, mock_async_clients, overrides, expected):
-        adapter = ClaudeAdapter(agent_id="a", owner_id="u", **CREDS, use_async=True, **overrides)
+        adapter = ClaudeAdapter(agent_id="a", use_async=True, **overrides)
         assert adapter.context_mode == expected
 
     def test_invalid_mode_raises(self, mock_async_clients):
         with pytest.raises(ValueError):
             ClaudeAdapter(
-                agent_id="a", owner_id="u", **CREDS, use_async=True,
+                agent_id="a", use_async=True,
                 context_mode="sometimes",
             )
 
     def test_set_context_mode_rejects_invalid(self, mock_async_clients):
         """The runtime toggle validates too, and leaves the mode unchanged on
         a rejected switch."""
-        adapter = ClaudeAdapter(agent_id="a", owner_id="u", **CREDS, use_async=True)
+        adapter = ClaudeAdapter(agent_id="a", use_async=True)
         with pytest.raises(ValueError, match="'auto', 'manual'"):
             adapter.set_context_mode("sometimes")
         # Mode is unchanged after the rejected switch.
@@ -579,10 +552,10 @@ class TestMemoryModeCadence:
     async def test_manual_never_injects(self, mock_async_clients):
         """manual — no fast context across turns (tool-only)."""
         adapter = ClaudeAdapter(
-            agent_id="a", owner_id="u", **CREDS, use_async=True,
+            agent_id="a", use_async=True,
             context_mode="manual",
         )
-        cb = adapter.hooks("conv-q1", "u", inject_context_pack_instruction=False)["UserPromptSubmit"][0].hooks[0]
+        cb = adapter.hooks("conv-q1", "u", inject_context_pack_instruction=False, auth=AUTH)["UserPromptSubmit"][0].hooks[0]
         assert await _prompt(cb) == PACK_LIST_ONLY
         _end_turn(adapter)
         assert await _prompt(cb) == {}  # already in this conversation's history
@@ -591,8 +564,8 @@ class TestMemoryModeCadence:
     @pytest.mark.asyncio
     async def test_auto_seeds_fast_only_at_open(self, clients):
         """auto → fast context seeded once at open, then not again."""
-        adapter = _adapter(clients, agent_id="a", owner_id="u", context_mode="auto")
-        cb = adapter.hooks("conv-q3", "u", inject_context_pack_instruction=False)["UserPromptSubmit"][0].hooks[0]
+        adapter = _adapter(clients, agent_id="a", context_mode="auto")
+        cb = adapter.hooks("conv-q3", "u", inject_context_pack_instruction=False, auth=AUTH)["UserPromptSubmit"][0].hooks[0]
 
         first = await _run(_prompt(cb))
         ctx1 = first["hookSpecificOutput"]["additionalContext"]
@@ -613,10 +586,10 @@ class TestMemoryModeCadence:
         effect on the next turn. auto seeds at conversation-open; flipping to
         manual then suppresses adapter injection."""
         adapter = ClaudeAdapter(
-            agent_id="a", owner_id="u", **CREDS, use_async=True,
+            agent_id="a", use_async=True,
             context_mode="auto",
         )
-        cb = adapter.hooks("conv-q7", "u", inject_context_pack_instruction=False)["UserPromptSubmit"][0].hooks[0]
+        cb = adapter.hooks("conv-q7", "u", inject_context_pack_instruction=False, auth=AUTH)["UserPromptSubmit"][0].hooks[0]
         first = await _prompt(cb)  # conversation-open seed
         assert "User prefers dark mode" in first["hookSpecificOutput"]["additionalContext"]
 
@@ -673,14 +646,14 @@ class TestAttachOnce:
         clients["retrieval"].get_system_prompt = AsyncMock(return_value="SERVER INSTR")
         clients["retrieval"].get_context_pack_list = AsyncMock(return_value=packs)
         return ClaudeAdapter(
-            agent_id="a", owner_id="u", **CREDS, use_async=True,
+            agent_id="a", use_async=True,
             context_mode="manual", **kw,
         )
 
     @pytest.mark.asyncio
     async def test_attached_on_first_turn_only(self, mock_async_clients):
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a1", "u")
+        hooks = adapter.hooks("conv-a1", "u", auth=AUTH)
 
         first = await _aturn(hooks)
         assert first.index("SERVER INSTR") < first.index("[Available context packs]")
@@ -692,7 +665,7 @@ class TestAttachOnce:
         """If the hook output may not have reached the model (no Stop for that
         turn), the next turn sends the blocks again."""
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a1b", "u")
+        hooks = adapter.hooks("conv-a1b", "u", auth=AUTH)
 
         await _aturn(hooks, stop=False)
         again = await _aturn(hooks)
@@ -704,7 +677,7 @@ class TestAttachOnce:
     async def test_new_conversation_gets_both_again(self, mock_async_clients):
         """A reset (new Claude conversation id) starts with an empty history."""
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a2", "u")
+        hooks = adapter.hooks("conv-a2", "u", auth=AUTH)
 
         await _aturn(hooks, "sdk-1")
         again = await _aturn(hooks, "sdk-2")
@@ -717,7 +690,7 @@ class TestAttachOnce:
     async def test_pre_compact_reattaches(self, mock_async_clients):
         """Compaction can summarize the earlier attachment away."""
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a3", "u")
+        hooks = adapter.hooks("conv-a3", "u", auth=AUTH)
         pre_compact = hooks["PreCompact"][0].hooks[0]
 
         await _aturn(hooks)
@@ -732,7 +705,7 @@ class TestAttachOnce:
     @pytest.mark.asyncio
     async def test_pre_compact_only_affects_its_conversation(self, mock_async_clients):
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a4", "u")
+        hooks = adapter.hooks("conv-a4", "u", auth=AUTH)
         pre_compact = hooks["PreCompact"][0].hooks[0]
 
         await _aturn(hooks, "sdk-1")
@@ -746,12 +719,12 @@ class TestAttachOnce:
         """A version_expired patch changes the catalog text; the model needs
         the new version, but the unchanged instruction isn't repeated."""
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a5", "u")
+        hooks = adapter.hooks("conv-a5", "u", auth=AUTH)
 
         await _aturn(hooks)
-        adapter._allowed_context_pack_list += " "  # stand-in for a version patch
+        adapter._pack_catalog.pack_list += " "  # stand-in for a version patch
         patched = await _aturn(hooks)
-        assert patched == adapter._allowed_context_pack_list
+        assert patched == adapter._pack_catalog.pack_list
         assert "SERVER INSTR" not in patched
         assert await _aturn(hooks) == ""
 
@@ -759,7 +732,7 @@ class TestAttachOnce:
     async def test_no_conversation_id_attaches_every_turn(self, mock_async_clients):
         """Without an id there's nothing to key on — keep the safe old behaviour."""
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a6", "u")
+        hooks = adapter.hooks("conv-a6", "u", auth=AUTH)
 
         for _ in range(2):
             text = await _aturn(hooks, conversation_id=None)
@@ -771,7 +744,7 @@ class TestAttachOnce:
     async def test_tracking_is_bounded(self, mock_async_clients, monkeypatch):
         monkeypatch.setattr(ClaudeAdapter, "_MAX_TRACKED_CONVERSATIONS", 2)
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a7", "u")
+        hooks = adapter.hooks("conv-a7", "u", auth=AUTH)
 
         await _aturn(hooks, "sdk-1")
         await _aturn(hooks, "sdk-2")
@@ -788,7 +761,7 @@ class TestAttachOnce:
         Claude conversation re-attaches only the instruction and catalog."""
         adapter = self._adapter(mock_async_clients)
         adapter.set_context_mode("auto")
-        hooks = adapter.hooks("conv-a8", "u")
+        hooks = adapter.hooks("conv-a8", "u", auth=AUTH)
 
         first = await _aturn(hooks, "sdk-1")
         assert "User prefers dark mode" in first
@@ -801,7 +774,7 @@ class TestAttachOnce:
     async def test_no_packs_no_instruction(self, mock_async_clients, packs):
         """The instruction explains the catalog; with no packs it's only cost."""
         adapter = self._adapter(mock_async_clients, packs=packs)
-        hooks = adapter.hooks("conv-a11", "u")
+        hooks = adapter.hooks("conv-a11", "u", auth=AUTH)
 
         assert await _aturn(hooks) == "[Available context packs]\n{}"
         mock_async_clients["retrieval"].get_system_prompt.assert_not_awaited()
@@ -819,7 +792,7 @@ class TestAttachOnce:
         """hooks(system_prompt=...) skips the instruction when the prompt
         already carries the server copy or the bundled text."""
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a12", "u", system_prompt=system_prompt)
+        hooks = adapter.hooks("conv-a12", "u", system_prompt=system_prompt, auth=AUTH)
 
         text = await _aturn(hooks)
         assert "PlanRules" in text
@@ -830,21 +803,21 @@ class TestAttachOnce:
     async def test_close_forgets_session_state(self, mock_async_clients):
         """A session id reused after close() fetches its prompt again."""
         adapter = self._adapter(mock_async_clients)
-        hooks = adapter.hooks("conv-a13", "u")
+        hooks = adapter.hooks("conv-a13", "u", auth=AUTH)
         await _aturn(hooks)
 
         await adapter.close()
         assert adapter._attached_blocks == {}
-        assert adapter._context_pack_prompt._pinned("conv-a13") is None
+        assert not adapter._pack_catalog.prompt._by_session
 
     def test_sync_attached_on_first_turn_only(self, mock_sync_clients):
         mock_sync_clients["retrieval"].get_system_prompt.return_value = "SERVER INSTR"
         mock_sync_clients["retrieval"].get_context_pack_list.return_value = _PACKS
         adapter = ClaudeAdapter(
-            agent_id="a", owner_id="u", **CREDS, use_async=False,
+            agent_id="a", use_async=False,
             context_mode="manual",
         )
-        hooks = adapter.hooks("conv-a9", "u")
+        hooks = adapter.hooks("conv-a9", "u", auth=AUTH)
         pre_compact = hooks["PreCompact"][0].hooks[0]
 
         assert "SERVER INSTR" in _turn(hooks)
@@ -857,8 +830,8 @@ class TestAttachOnce:
     def test_hooks_existing_hooks_replaces_own_matchers(self, mock_async_clients):
         adapter = self._adapter(mock_async_clients)
         mine = sys.modules["claude_agent_sdk"].HookMatcher(matcher=".*", hooks=[lambda *a: {}])
-        once = adapter.hooks("conv-a10", "u", existing_hooks={"Stop": [mine]})
-        twice = adapter.hooks("conv-a10", "u", existing_hooks=once)
+        once = adapter.hooks("conv-a10", "u", existing_hooks={"Stop": [mine]}, auth=AUTH)
+        twice = adapter.hooks("conv-a10", "u", existing_hooks=once, auth=AUTH)
         assert twice["Stop"][0] is mine
         assert len(twice["Stop"]) == 2
         assert len(twice["UserPromptSubmit"]) == 1
@@ -876,12 +849,10 @@ class TestHooksIntegration:
 
         adapter = ClaudeAdapter(
             agent_id="agent-test",
-            owner_id="user-001",
-            **CREDS,
             use_async=True,
         )
 
-        hooks = adapter.hooks("conv-int", "user-001", inject_context_pack_instruction=False)
+        hooks = adapter.hooks("conv-int", "user-001", inject_context_pack_instruction=False, auth=AUTH)
 
         # This should not raise
         options = ClaudeAgentOptions(

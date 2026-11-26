@@ -40,10 +40,9 @@ ace = AgentContextClient()
 # 1. Open — authenticates, retrieves seed context + pack catalog, creates the conversation.
 opened = ace.start_conversation(
     title="support chat",
-    auth=auth,                       # UserContextAuth or ContextAuth (see Credentials in QUICKSTART)
+    auth=auth,                       # UserContextAuth, or ContextAuth(..., aid=, xid=end_user_id)
     agent_id="your_agent_id",        # registered agent id
-    owner_id=end_user_id,            # required with ContextAuth; defaults to auth.user_id with UserContextAuth
-)
+)                                    # owner = auth.xid (ContextAuth) or auth.user_id (UserContextAuth)
 conversation_id = opened["conversation_id"]
 
 system_prompt = BASE_PROMPT + "\n\n" + opened["system_prompt_suffix"]
@@ -132,8 +131,8 @@ participant on the ingestion service.
 | `title` | No | Human-readable conversation name. |
 | `auth` | Yes, on the first call | A `UserContextAuth` or `ContextAuth` instance (see *Credentials* in [QUICKSTART.md](QUICKSTART.md)). On later calls, omit it. A later `auth` must be verifiably the same identity (see *Identity per instance*), then is ignored: the first auth keeps serving and refreshing tokens. To switch credentials or identity, call `reset()` first. |
 | `agent_id` | On the first call, unless the auth carries it | Your registered agent id. Defaults to the agent id the auth was built with. |
-| `owner_id` | With `ContextAuth` | The end user the conversation belongs to. Defaults to `auth.user_id` with `UserContextAuth`. |
-| `owner_type` | No | Identity kind of `owner_id`. Defaults to the auth's default (`"employee"` for `UserContextAuth`, `"individual"` for `ContextAuth`). If you use `UserContextAuth` but pass a customer's id as `owner_id`, set `owner_type="individual"`. Otherwise retrieval looks up the wrong identity kind and returns empty context. |
+| `owner_id` | No | The owner comes from the auth, in this order: `auth.xid` (a `ContextAuth` acting for one end user; `owner_id` is ignored on the first call), else `auth.user_id` (a `UserContextAuth`; a passed `owner_id` must equal it, else `ValueError`), else `owner_id` (only for an auth with neither). |
+| `owner_type` | No | Identity kind of the owner. Defaults to the auth's default (`"employee"` for `UserContextAuth`, `"individual"` for `ContextAuth`). |
 | `dataspace` | No | Data Cloud dataspace. Default: `"default"`. |
 
 **Returns** `dict`:
@@ -152,7 +151,7 @@ The exceptions depend on which step fails.
 
 | Step | Exception | When |
 |---|---|---|
-| Any | `ValueError` | `auth`, `agent_id`, or `owner_id` is missing or can't be resolved. Also raised when a later `auth` can't be verified as the bound identity (see *Identity per instance*), or `agent_id`, `owner_id`, `owner_type`, or `dataspace` differs from the identity this instance is already bound to (call `reset()` first). |
+| Any | `ValueError` | `auth` or `agent_id` is missing, the owner can't be resolved, or an `owner_id` differs from a `UserContextAuth`'s `user_id`. Also raised when a later `auth` can't be verified as the bound identity (see *Identity per instance*), or `agent_id`, `owner_id`, `owner_type`, or `dataspace` differs from the identity this instance is already bound to (call `reset()` first). |
 | Authentication | `ReauthRequired` | `UserContextAuth` only: the refresh token was rejected. The user must sign in again. |
 | Authentication | `httpx.HTTPStatusError`, `httpx.TransportError` | The token exchange failed, e.g. a bad consumer key or a 401. Transient failures are retried first. |
 | Authentication | `ValueError` | The token response was malformed or missing a field. |
@@ -171,7 +170,7 @@ two empty-`pack_ids` cases then behave differently:
 
 ```python
 opened = ace.start_conversation(
-    title="support chat", auth=auth, agent_id="your_agent_id", owner_id=end_user_id,
+    title="support chat", auth=auth, agent_id="your_agent_id",
 )
 system_prompt = BASE_PROMPT + "\n\n" + opened["system_prompt_suffix"]
 ```
@@ -391,11 +390,10 @@ different end user or agent.
   login host, consumer key, `subject` and `xid`, and for a `UserContextAuth`
   a resolved `user_id` equal to the bound one. Anything it can't verify
   raises, including a fresh `UserContextAuth` that hasn't fetched a token
-  yet. Pass the bound auth object, or omit `auth`. A different `owner_id`
-  also raises. With `ContextAuth`, the
-  end user is only identified by `owner_id`. If you omit it on a later call,
-  the bound owner is used. Use one instance per end user, or `reset()`
-  between users.
+  yet. Pass the bound auth object, or omit `auth`. On a later call, an
+  `owner_id` that differs from the bound owner also raises; omit it and the
+  bound owner is used. With `ContextAuth`, the end user is its `xid`. Use
+  one instance per end user, or `reset()` between users.
 - **Not for concurrent lifecycle calls.** The instance tracks the active
   conversation and the open turn without locking. Don't run lifecycle
   calls for one instance from several threads at once. This includes
@@ -449,7 +447,7 @@ async def on_user_prompt_submit(input_data, tool_use_id, context):
         state["opened"] = await asyncio.to_thread(
             ace.start_conversation,
             conversation_id=session_id, title="support chat",
-            auth=auth, agent_id=agent_id, owner_id=end_user_id,
+            auth=auth, agent_id=agent_id,
         )
     prompt = (input_data.get("prompt") or "").strip()
     if prompt:
@@ -571,7 +569,7 @@ async def pre_turn(graph_state, config):
     opened[thread_id] = await asyncio.to_thread(
         ace.start_conversation,
         conversation_id=thread_id, title="support chat",
-        auth=auth, agent_id=agent_id, owner_id=end_user_id,
+        auth=auth, agent_id=agent_id,
     )
     text = last_user_text(graph_state)
     if text:

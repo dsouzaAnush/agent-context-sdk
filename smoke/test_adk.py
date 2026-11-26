@@ -12,13 +12,13 @@ auto-detect binds the Beacon owner.
 from __future__ import annotations
 
 import asyncio
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
 import pytest
 
 from harness import (
     AGENT_ID, OWNER_ID, SYSTEM_PROMPT, TOOL_NAME, TURNS,
-    Capture, FakeAuth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
+    Capture, fake_auth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
     SmokeContract, lookup_order, new_session_id, read_back, script_next,
 )
 
@@ -68,7 +68,9 @@ class ScriptedLlm(BaseLlm):
         yield LlmResponse(content=types.Content(role="model", parts=[part]))
 
 
-async def drive(adapter: GoogleAdkAdapter, model: BaseLlm, capture: Capture) -> None:
+async def drive(
+    adapter: GoogleAdkAdapter, model: BaseLlm, capture: Capture, auth: Any,
+) -> None:
     agent = LlmAgent(
         name="smoke_adk",
         model=model,
@@ -82,6 +84,7 @@ async def drive(adapter: GoogleAdkAdapter, model: BaseLlm, capture: Capture) -> 
     )
     runner = Runner(app_name=APP_NAME, agent=agent, session_service=sessions)
     try:
+        await adapter.bind_auth(capture.session_id, auth)
         for turn in TURNS:
             reply = ""
             async for event in runner.run_async(
@@ -102,8 +105,8 @@ async def drive(adapter: GoogleAdkAdapter, model: BaseLlm, capture: Capture) -> 
 def _run_offline() -> Capture:
     capture = Capture("adk", new_session_id("adk"), OWNER_ID, AGENT_ID)
     with MockBeacon(capture):
-        adapter = GoogleAdkAdapter(AGENT_ID, owner_id=OWNER_ID, auth=FakeAuth())
-        asyncio.run(drive(adapter, ScriptedLlm(), capture))
+        adapter = GoogleAdkAdapter(AGENT_ID)
+        asyncio.run(drive(adapter, ScriptedLlm(), capture, fake_auth()))
     return capture
 
 
@@ -134,10 +137,8 @@ def live_capture(live_config: LiveConfig) -> Capture:
 
     async def run() -> None:
         with RecordingPassThrough(capture):
-            adapter = GoogleAdkAdapter(
-                live_config.agent_id, owner_id=live_config.owner_id, auth=live_config.auth,
-            )
-            await drive(adapter, ScriptedLlm(), capture)
+            adapter = GoogleAdkAdapter(live_config.agent_id)
+            await drive(adapter, ScriptedLlm(), capture, live_config.auth)
         capture.readback = await read_back(live_config, capture.session_id)
 
     asyncio.run(run())

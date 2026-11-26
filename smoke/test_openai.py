@@ -20,7 +20,7 @@ import pytest
 
 from harness import (
     AGENT_ID, OWNER_ID, SYSTEM_PROMPT, TOOL_NAME, TURNS,
-    Capture, FakeAuth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
+    Capture, fake_auth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
     SmokeContract, lookup_order, new_session_id, read_back, script_next,
 )
 
@@ -89,19 +89,21 @@ class ScriptedModel(Model):
         raise NotImplementedError
 
 
-async def drive(adapter: OpenAIAdapter, model: Model, capture: Capture) -> None:
+async def drive(
+    adapter: OpenAIAdapter, model: Model, capture: Capture, auth: Any,
+) -> None:
     sid = capture.session_id
     agent = Agent(
         name="smoke-openai",
-        instructions=adapter.instructions_provider(SYSTEM_PROMPT, session_id=sid),
+        instructions=adapter.instructions_provider(SYSTEM_PROMPT, session_id=sid, auth=auth),
         model=model,
-        tools=[*adapter.default_tools(sid), function_tool(lookup_order)],
+        tools=[*adapter.default_tools(sid, auth=auth), function_tool(lookup_order)],
     )
     history: list[Any] = []
     try:
         for turn in TURNS:
             history = [*history, {"role": "user", "content": turn.user}]
-            hooks = adapter.run_hooks(sid, user_input=turn.user)
+            hooks = adapter.run_hooks(sid, user_input=turn.user, auth=auth)
             try:
                 result = await Runner.run(agent, history, hooks=hooks)
             finally:
@@ -118,8 +120,8 @@ async def drive(adapter: OpenAIAdapter, model: Model, capture: Capture) -> None:
 def _run_offline() -> Capture:
     capture = Capture("openai", new_session_id("openai"), OWNER_ID, AGENT_ID)
     with MockBeacon(capture):
-        adapter = OpenAIAdapter(AGENT_ID, owner_id=OWNER_ID, auth=FakeAuth())
-        asyncio.run(drive(adapter, ScriptedModel(), capture))
+        adapter = OpenAIAdapter(AGENT_ID)
+        asyncio.run(drive(adapter, ScriptedModel(), capture, fake_auth()))
     return capture
 
 
@@ -150,10 +152,8 @@ def live_capture(live_config: LiveConfig) -> Capture:
 
     async def run() -> None:
         with RecordingPassThrough(capture):
-            adapter = OpenAIAdapter(
-                live_config.agent_id, owner_id=live_config.owner_id, auth=live_config.auth,
-            )
-            await drive(adapter, ScriptedModel(), capture)
+            adapter = OpenAIAdapter(live_config.agent_id)
+            await drive(adapter, ScriptedModel(), capture, live_config.auth)
         capture.readback = await read_back(live_config, capture.session_id)
 
     asyncio.run(run())

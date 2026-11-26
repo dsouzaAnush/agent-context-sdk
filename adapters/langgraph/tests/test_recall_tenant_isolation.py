@@ -12,7 +12,7 @@ mid-``await``, so one tenant's recall could read another tenant's memory.
 
 Under the current cache-only tool there is no live GET at all — the tool
 reads whatever the adapter's policy-driven fetch stored in
-``_SHARED_POLICY_STATE[(owner, agent_id, session_id)]``. The *same hazard*
+``_SHARED_POLICY_STATE[(owner, agent_id, session_id, tenant)]``. The *same hazard*
 still applies at the cache lookup: if the tool resolved owner from the
 shared map, interleaved turns would read the wrong tenant's cached payload.
 
@@ -24,7 +24,10 @@ race-free. These tests pin that behaviour against the cache-only read:
 - the config owner wins over the ``_session_owner`` map (the whole point);
 - two same-session/different-owner reads each hit their own cache entry even
   when interleaved;
-- the map is used only as a fallback when no owner rode in on the config.
+- with no owner on the config the tool serves nothing — there is no map
+  fallback any more (the owner is whoever the call's ``auth=`` resolves to);
+- the same owner + session on two tenants (Beacon base URLs) read separate
+  cache entries.
 """
 from __future__ import annotations
 
@@ -34,21 +37,23 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 from agentic_context_langgraph import LangGraphAdapter
+from agentic_context_langgraph.adapter import _SessionOwner
 
-from .conftest import BASE_URL, _build_graph
+from ._auth import as_owner, ctx_auth
+from .conftest import _build_graph, mock_key, use_mock_connection
 
 
 def _make_adapter(**overrides: Any) -> LangGraphAdapter:
     kwargs: dict[str, Any] = {
         "graph": _build_graph(),
         "agent_id": "bot",
-        "owner_id": "default@o.com",
-        "api_key": "tok",
-        "base_url": BASE_URL,
         "dataspace": "default",
     }
     kwargs.update(overrides)
-    return LangGraphAdapter(**kwargs)
+    adapter = LangGraphAdapter(**kwargs)
+    for owner in ("alice@o.com", "bob@o.com", "caller@o.com", "victim@o.com"):
+        use_mock_connection(adapter, AsyncMock(), auth=as_owner(owner))
+    return adapter
 
 
 def _seed_cache(
@@ -57,10 +62,11 @@ def _seed_cache(
     owner: str,
     sid: str,
     payload: dict[str, Any],
+    tenant: str = "",
 ) -> None:
-    """Seed the process-shared policy state for (owner, adapter.agent_id, sid)."""
+    """Seed the process-shared policy state for (owner, agent_id, sid, tenant)."""
     cls = type(adapter)
-    key = (owner, adapter.agent_id, sid)
+    key = adapter._policy_key(sid, owner, tenant)
     with cls._SHARED_POLICY_LOCK:
         cls._SHARED_POLICY_STATE[key] = {
             "last_payload": payload,
@@ -75,6 +81,7 @@ async def _invoke(tool, *, sid: str, owner: str | None) -> Any:
     configurable: dict[str, Any] = {"thread_id": sid}
     if owner is not None:
         configurable["agentic_owner_id"] = owner
+        configurable["agentic_conn"] = mock_key(owner)
     return await tool.ainvoke({}, config={"configurable": configurable})
 
 
@@ -88,7 +95,7 @@ async def test_tool_never_calls_get_context_even_with_retrieval_wired() -> None:
     client = AsyncMock()
     client.get_context = AsyncMock(return_value={"userContext": [{"entry": "x"}]})
     adapter = _make_adapter()
-    adapter._owned_retrieval_client = client
+    use_mock_connection(adapter, client, auth=as_owner("alice@o.com"))
 
     _seed_cache(
         adapter, owner="alice@o.com", sid="ses-shared",
@@ -112,7 +119,9 @@ async def test_config_owner_overrides_stale_session_owner_map() -> None:
     adapter = _make_adapter()
     # Simulate another turn/instance having stamped a DIFFERENT owner for this
     # very session into the shared map.
-    adapter._session_owner["ses-shared"] = "victim@o.com"
+    adapter._session_owner["ses-shared"] = _SessionOwner(
+        "victim@o.com", "", mock_key("victim@o.com")
+    )
 
     # Seed separate cache entries under each owner so a wrong-owner cache
     # lookup would surface the *other* tenant's payload.
@@ -163,27 +172,51 @@ async def test_concurrent_same_session_different_owner_reads_isolated() -> None:
     assert r_bob == {"userContext": [{"entry": "bob-fact"}]}
 
 
-# ─── fallback to the map when no owner rode in ───────────────────────
+# ─── no owner on the config → nothing ────────────────────────────────
 
 
-async def test_session_owner_map_used_only_as_fallback() -> None:
-    """With no owner on the config (direct/non-graph invocation), the tool
-    falls back to ``_owner_for_session(sid)`` — which reads the per-session
-    map. Preserves the pre-existing behaviour for callers that don't thread
-    an owner."""
+async def test_no_config_owner_serves_nothing_even_with_session_owner_map() -> None:
+    """With no owner on the config (direct/non-graph invocation) the tool no
+    longer falls back to the ``_session_owner`` map — it returns empty."""
     adapter = _make_adapter()
-    adapter._session_owner["ses-1"] = "mapped@o.com"
+    adapter._session_owner["ses-1"] = _SessionOwner("alice@o.com", "", mock_key("alice@o.com"))
     _seed_cache(
-        adapter, owner="mapped@o.com", sid="ses-1",
-        payload={"userContext": [{"entry": "mapped-fact"}]},
-    )
-    # Also seed a decoy entry under the constructor default owner so the only
-    # way to return "mapped-fact" is to resolve through the session map.
-    _seed_cache(
-        adapter, owner="default@o.com", sid="ses-1",
-        payload={"userContext": [{"entry": "default-fact"}]},
+        adapter, owner="alice@o.com", sid="ses-1",
+        payload={"userContext": [{"entry": "alice-fact"}]},
     )
 
     result = await _invoke(adapter.make_context_retrieval_tool(), sid="ses-1", owner=None)
 
-    assert result == {"userContext": [{"entry": "mapped-fact"}]}
+    assert result == {"userContext": []}
+
+
+# ─── the cache is tenant-scoped ──────────────────────────────────────
+
+
+async def test_same_owner_and_session_on_two_tenants_read_their_own_cache() -> None:
+    """Two orgs (Beacon base URLs) can both have an owner ``alice@o.com`` and a
+    session ``ses-1``: the process-shared cache key carries the tenant, so each
+    connection's recall reads only its own org's payload."""
+    from agentic_context._connections import Connection, _Slot
+
+    adapter = LangGraphAdapter(graph=_build_graph(), agent_id="bot", dataspace="default")
+    adapter._aenter_called = True
+    keys = {}
+    for tenant in ("https://org-a.example.com", "https://org-b.example.com"):
+        ingest = AsyncMock()
+        ingest.base_url = tenant
+        key = keys[tenant] = f"user-{tenant}"
+        auth = ctx_auth("alice@o.com")
+        adapter._conns.users._register(
+            _Slot(auth, key, Connection(ingest, AsyncMock(), "individual", key))
+        )
+        _seed_cache(adapter, owner="alice@o.com", sid="ses-1", tenant=tenant,
+                    payload={"userContext": [{"entry": f"fact@{tenant}"}]})
+    tool = adapter.make_context_retrieval_tool()
+
+    for tenant, key in keys.items():
+        result = await tool.ainvoke({}, config={"configurable": {
+            "thread_id": "ses-1", "agentic_owner_id": "alice@o.com", "agentic_conn": key,
+        }})
+        assert result == {"userContext": [{"entry": f"fact@{tenant}"}]}
+    assert len(type(adapter)._SHARED_POLICY_STATE) == 2

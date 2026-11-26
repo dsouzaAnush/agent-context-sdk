@@ -18,13 +18,7 @@ from agentic_context_foundry.adapter import FoundryAdapter
 pytest.register_assert_rewrite("context_pack_contract")
 from context_pack_contract import PACK, ContextPackToolContract  # noqa: E402
 
-
-class _Auth:
-    def get_token(self) -> tuple[str, str]:
-        return "token", "http://beacon.test"
-
-    def attach(self, _client: object) -> None:
-        return None
+from ._auth import conn_of, ctx_auth  # noqa: E402
 
 
 class _Harness:
@@ -34,34 +28,48 @@ class _Harness:
     instruction = FOUNDRY_INSTRUCTION
 
     def __init__(self) -> None:
-        self.adapter = FoundryAdapter(agent_id=self.agent_id, owner_id=self.owner_id, auth=_Auth())
-        self.adapter._manager = AsyncMock(  # type: ignore[method-assign]
+        self.real = FoundryAdapter(agent_id=self.agent_id)
+        self.adapter: Any = self.real
+        self.auth = ctx_auth(self.owner_id)
+        self.real._manager = AsyncMock(  # type: ignore[method-assign]
             return_value=SimpleNamespace(_owner_id=self.owner_id),
         )
-        self.retrieval = self.adapter._retrieval_client
+
+    async def open(self) -> None:
+        self.conn = await conn_of(self.adapter, self.auth)
+        self.retrieval = self.conn.retrieval
         self.retrieval.get_context_pack = AsyncMock(return_value=PACK)
         self.retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
 
     def set_pack_response(self, return_value: Any = None, *, raises: Exception | None = None) -> None:
         self.retrieval.get_context_pack = AsyncMock(return_value=return_value, side_effect=raises)
 
+    def pack_versions(self) -> dict[str, int]:
+        return self.real._pack_catalog.versions
+
+    def catalog_block(self) -> str:
+        return self.real._pack_catalog.block
+
     def make_tool(self, pack_ids: list[str]) -> Any:
-        self.adapter._allowed_pack_ids = set(pack_ids)
-        return self.adapter.make_get_context_pack_tool(self.conversation_id, self.owner_id)
+        self.real._pack_catalog.pack_ids = set(pack_ids)
+        return self.adapter.make_get_context_pack_tool(
+            self.conversation_id, self.owner_id, auth=self.auth,
+        )
 
     async def invoke(self, tool: Any, **args: Any) -> dict:
         return await tool.invoke(arguments=args, skip_parsing=True)
 
     async def load_catalog(self, packs: list[dict]) -> None:
         self.retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": packs})
-        await self.adapter._maybe_inject_context_pack_list(is_open=True)
+        await self.real._maybe_inject_context_pack_list(self.conn, is_open=True)
 
 
 @pytest.fixture
 async def pack_harness():
     harness = _Harness()
+    await harness.open()
     yield harness
-    await harness.adapter.close()
+    await harness.real.close()
 
 
 class TestContextPackContract(ContextPackToolContract):

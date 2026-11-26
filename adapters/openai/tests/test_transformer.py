@@ -127,12 +127,12 @@ def test_entry_is_dropped(transformer, entry) -> None:
     ("entries", "event_types", "last_event_id", "last_variable"),
     [
         # A single assistant turn with content + tool_calls → one record
-        # each, text first (chronologically it is the pre-tool reply).
+        # each, text first: text sent with a tool call is agent_reasoning.
         (
             [{"role": "assistant", "content": "Let me look that up.", "tool_calls": [{
                 "id": "call_1", "function": {"name": "lookup", "arguments": "{}"},
             }]}],
-            ["agent_response", "tool_call"], None, None,
+            ["agent_reasoning", "tool_call"], None, None,
         ),
         # ``{"role": "tool"}`` carries only tool_call_id, so Name must come
         # from the preceding assistant tool_calls entry (shared state across
@@ -167,7 +167,7 @@ def test_entry_is_dropped(transformer, entry) -> None:
                 {"role": "tool", "tool_call_id": "call_1", "content": '{"status": "delivered"}'},
                 {"role": "assistant", "content": "Your order was delivered."},
             ],
-            ["user_message", "agent_response", "tool_call", "tool_result", "agent_response"],
+            ["user_message", "agent_reasoning", "tool_call", "tool_result", "agent_response"],
             None, None,
         ),
     ],
@@ -302,3 +302,76 @@ def test_owner_is_per_call() -> None:
         for sid, owner in [("ses-a", "alice@corp.com"), ("ses-b", "bob"), ("ses-c", None)]
     ]
     assert owners == ["alice@corp.com", "bob", "fallback"]
+
+
+# ─── Text sent with a tool call is agent_reasoning ────────────────
+
+def test_chat_completions_tool_call_text_is_reasoning_trace(transformer) -> None:
+    records = transformer.transform([
+        {"role": "assistant", "content": "Let me look that up.", "tool_calls": [{
+            "id": "call_1", "function": {"name": "lookup", "arguments": "{}"},
+        }]},
+    ], "ses-001")
+    lead = records[0]
+    assert (lead.event_type, lead.category, lead.content) == ("agent_reasoning", "Trace", None)
+    assert lead.variable == {"OutputValueText": "Let me look that up."}
+
+
+@pytest.mark.parametrize(
+    ("entries", "event_types"),
+    [
+        # Responses API: the message item is followed by a function_call in
+        # the same model output (a reasoning item between them is skipped).
+        (
+            [
+                {"type": "message", "role": "assistant", "id": "msg_1",
+                 "content": [{"type": "output_text", "text": "Let me check."}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "x"}]},
+                {"type": "function_call", "name": "lookup", "call_id": "fc_1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "fc_1", "output": "ok"},
+                {"type": "message", "role": "assistant", "id": "msg_2",
+                 "content": [{"type": "output_text", "text": "Done."}]},
+            ],
+            ["agent_reasoning", "agent_reasoning", "tool_call", "tool_result", "agent_response"],
+        ),
+        # A reply that is last, or followed by the next user turn, stays a Message.
+        (
+            [
+                {"type": "message", "role": "assistant", "id": "msg_1",
+                 "content": [{"type": "output_text", "text": "Hi."}]},
+                {"role": "user", "content": "lookup please"},
+            ],
+            ["agent_response", "user_message"],
+        ),
+        # Hosted tools (web search, MCP, computer, …) have no output item: the
+        # text before the call is reasoning, the text after it is the reply.
+        (
+            [
+                {"type": "message", "role": "assistant", "id": "msg_1",
+                 "content": [{"type": "output_text", "text": "Let me check."}]},
+                {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+                {"type": "message", "role": "assistant", "id": "msg_2",
+                 "content": [{"type": "output_text", "text": "Done."}]},
+            ],
+            ["agent_reasoning", "agent_response"],
+        ),
+        # Text after a function_call in one output is kept as the reply: the
+        # entries alone can't tell it from a hosted tool's answer.
+        (
+            [
+                {"type": "function_call", "name": "lookup", "call_id": "fc_1", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "id": "msg_1",
+                 "content": [{"type": "output_text", "text": "Calling it."}]},
+            ],
+            ["tool_call", "agent_response"],
+        ),
+    ],
+    ids=["responses-message-then-function-call", "responses-final-reply",
+         "responses-hosted-tool", "responses-text-after-function-call"],
+)
+def test_responses_tool_call_text_is_reasoning(transformer, entries, event_types) -> None:
+    records = transformer.transform(entries, "ses-001")
+    assert [r.event_type for r in records] == event_types
+    if event_types[0] == "agent_reasoning":
+        assert records[0].variable == {"OutputValueText": "Let me check."}
+        assert records[-1].content == "Done."

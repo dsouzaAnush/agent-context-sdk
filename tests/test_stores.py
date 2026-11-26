@@ -219,7 +219,7 @@ def test_file_token_store_ids_cannot_escape_directory(tmp_path):
 def _auth(store, **kw):
     return UserContextAuth.from_store(
         store, org_id="00D1", user_id="005A", consumer_key="3MVGtest",
-        consumer_secret="s", login_url=LOGIN_URL, **kw,
+        consumer_secret="s", login_url=LOGIN_URL, aid="agent-1", **kw,
     )
 
 

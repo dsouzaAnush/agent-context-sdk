@@ -19,7 +19,9 @@ import pytest
 
 from agentic_context_openai import OpenAIAdapter
 
-from .test_adapter import CREDS, mock_async_clients  # noqa: F401 (fixture import)
+from ._auth import ctx_auth
+
+AUTH = ctx_auth("user-001")
 
 LOGGER_NAME = "agentic_context_openai.adapter"
 
@@ -27,16 +29,13 @@ LOGGER_NAME = "agentic_context_openai.adapter"
 @pytest.mark.asyncio
 async def test_list_sessions_survives_attribute_error(mock_async_clients, caplog) -> None:
     adapter = OpenAIAdapter(
-        agent_id="agent-support",
-        owner_id="user-001",
-        **CREDS,
-    )
+        agent_id="agent-support")
     mock_async_clients["retrieval"].list_conversations = AsyncMock(
         side_effect=AttributeError("no attribute 'list_conversations'")
     )
 
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        result = await adapter.list_sessions()
+        result = await adapter.list_sessions(auth=AUTH)
 
     assert result == []
     assert "list_sessions" in caplog.text

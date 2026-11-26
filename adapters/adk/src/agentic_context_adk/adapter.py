@@ -15,19 +15,18 @@ own AsyncSessionManager (managers share the two HTTP clients but never share the
 mutable owner/session state). Concurrent interleaved turns for different users
 cannot stomp each other's identity. See ``_current_session_id`` and ``_manager_for``.
 
-Usage (shared ContextAuth instance — recommended when sharing auth across adapters):
-    auth = ContextAuth(private_key=..., consumer_key=..., subject=..., login_url=...)
-    adapter = GoogleAdkAdapter(agent_id="my-agent", auth=auth)
+The adapter holds no credentials. ADK invokes its callbacks and tools with
+only the session in hand, so the app binds each session to the auth of the
+end user it serves before that session's turns:
+``await adapter.bind_auth(session_id, auth)``. Every Beacon call those turns
+make (conversation open, ingest, recall, context packs) then runs on that
+auth's own connection, and the owner comes from the auth: ``auth.xid`` for a
+``ContextAuth`` / ``ApiKeyAuth``, ``auth.user_id`` for a ``UserContextAuth``.
+All connections share one HTTP pool. A session with no bound auth records and
+reads nothing.
 
-Usage (inline credentials — SDK builds ContextAuth internally):
-    adapter = GoogleAdkAdapter(
-        agent_id="my-agent",
-        private_key=Path("server.key").read_text(),
-        consumer_key="3MVG...",
-        subject="user@org.com",
-        login_url="login.salesforce.com",
-    )
-
+Usage:
+    adapter = GoogleAdkAdapter(agent_id="my-agent")
     adapter.register_shutdown()  # wire SIGINT/SIGTERM in one line
 
     agent = LlmAgent(
@@ -35,11 +34,15 @@ Usage (inline credentials — SDK builds ContextAuth internally):
         **adapter.callback_kwargs(),  # all 4 callbacks in one call
     )
 
-    try:
-        async for event in runner.run_async(...):
-            pass
-    finally:
-        await adapter.close()
+    # Per end user (the app owns this auth's lifetime):
+    auth = ContextAuth(private_key=..., consumer_key=..., subject=...,
+                       login_url=..., aid="my-agent", xid=customer_id)
+    await adapter.bind_auth(session_id, auth)
+    async for event in runner.run_async(..., session_id=session_id):
+        pass
+    await adapter.release(auth)  # when that user is done (not per session)
+
+    await adapter.close()  # on shutdown
 """
 from __future__ import annotations
 
@@ -63,11 +66,7 @@ from agentic_context import (
     CONTEXT_PACK_INSTRUCTION,
     CONTEXT_PACK_TIMEOUT_S,
     CONTEXT_PACK_LIST_MARKER,
-    ApiKeyAuth,
-    AsyncIngestionClient,
-    AsyncRetrievalClient,
     AsyncSessionManager,
-    ContextAuth,
     Capabilities,
     Record,
 )
@@ -78,6 +77,17 @@ from agentic_context.retrieval import (
     patch_pack_version_in_catalog,
     version_mismatch_entry,
 )
+from agentic_context._connections import (
+    AdapterConnections,
+    Connection,
+    PerCallAuth,
+    check_owner_id,
+    check_session_owner,
+    owner_of_request,
+    require_auth,
+    shared_http_client,
+)
+from agentic_context.auth import UserContextAuth
 
 logger = logging.getLogger(__name__)
 
@@ -171,14 +181,45 @@ def _resolve_context_mode(mode: str) -> bool:
     )
 
 
+class _PackCatalog:
+    """The agent's fetched context-pack catalog.
+
+    ``ids`` are the authorized ``contextPackId``s, ``block`` is the formatted
+    catalog appended to the system instruction (the empty marker block until
+    a fetch succeeds), and ``versions`` maps pack id -> catalog version (ints
+    only) so the pack tool can fill in an omitted ``context_pack_version``.
+    """
+
+    __slots__ = ("block", "ids", "versions")
+
+    def __init__(
+        self,
+        ids: set[str] | None = None,
+        block: str | None = None,
+        versions: dict[str, int] | None = None,
+    ) -> None:
+        self.ids: set[str] = ids or set()
+        self.block: str = block or f"{_CONTEXT_PACK_LIST_MARKER}\n{{}}"
+        self.versions: dict[str, int] = versions or {}
+
+
+# Adapter name used in the shared connection registry's error messages.
+_NAME = "GoogleAdkAdapter"
+
+
 class GoogleAdkAdapter:
     """Google ADK adapter.
 
     Converts ADK callbacks to Record objects and ships them to Beacon
     via AsyncSessionManager at the end of each turn.
 
-    Requires ContextAuth credentials (auth= or inline private_key/consumer_key/
-    subject/login_url). Tests may inject a session_manager directly to skip HTTP.
+    Holds no credentials. Each session runs on the auth the app binds to it
+    with :meth:`bind_auth` (a ``ContextAuth`` / ``ApiKeyAuth`` with the end
+    user's ``xid=``, or a signed-in user's ``UserContextAuth``); the owner comes
+    from that auth. Direct calls (:meth:`get_context`, :meth:`add_participant`,
+    :meth:`get_context_pack_instruction`) take ``auth=`` or use the current
+    turn's bound auth. ``owner_type=`` overrides each auth's
+    ``default_owner_type``.
     """
 
     capabilities = Capabilities(working=True, persistent=True)
@@ -186,37 +227,9 @@ class GoogleAdkAdapter:
     def __init__(
         self,
         agent_id: str,
-        # Optional. The customer's identity is per-conversation, not per-adapter,
-        # so the modern path is to leave this unset and supply owner_id at
-        # conversation-open via adapter.hooks(on_conversation_start=...). Passing
-        # it here sets the single-owner FALLBACK (bootstrap / single-user / tests
-        # / direct calls made outside any turn); it is still accepted without
-        # warning. When left None and no hook/auto-detect resolves an owner, the
-        # adapter no-ops its Beacon writes/reads for that session rather than
-        # attributing them to a placeholder. (Was `"placeholder"` pre-W2.)
-        owner_id: str | None = None,
         *,
-        # Pass a shared auth instance (recommended when sharing auth across
-        # adapters). ContextAuth = production (direct creds); ApiKeyAuth = the demo
-        # api-key path (downloads the bundle from a secret server, then behaves
-        # exactly like ContextAuth). Both expose the same token/attach surface.
-        auth: ContextAuth | ApiKeyAuth | None = None,
-        # Credential-based auth — SDK manages token exchange and refresh
-        private_key: str = "",
-        consumer_key: str = "",
-        subject: str = "",
-        login_url: str = "",
-        # API-key auth — the demo / platform-hosted path. Pass the single
-        # per-agent key issued by Context Builder and the adapter builds an
-        # ApiKeyAuth for you: on the first turn it downloads the credential
-        # bundle (privateKey/consumerKey/subject/loginUrl/agentId) from the
-        # secret server, then behaves exactly like ContextAuth. This is the
-        # "customer only gives you the API key" entry point — no wrapper, no
-        # token pre-fetch. secret_server_url may be omitted, in which case
-        # ApiKeyAuth reads AGENTIC_CONTEXT_SECRET_SERVER_URL; there is no
-        # baked-in host, so one of the two must be set (fails closed otherwise).
-        agent_api_key: str = "",
-        secret_server_url: str = "",
+        # No credentials here: each session runs on the auth bound to it with
+        # bind_auth(session_id, auth), and its owner comes from that auth.
         dataspace: str | None = None,
         owner_type: str | None = None,
         # The one context-behaviour selector. One value picks a whole behaviour;
@@ -244,18 +257,9 @@ class GoogleAdkAdapter:
         # has no sync mode, so http_observer is always honoured (no warning).
         http_observer: HttpObserver | None = None,
         # Full-override for Beacon's AiAgentParticipant block.
-        # None = AiAgentType="GoogleADK" + agent_id. Not combinable with an
-        # injected session_manager, which carries its own.
+        # None = AiAgentType="GoogleADK" + agent_id.
         agent_participant_variable: dict[str, Any] | None = None,
-        # Injection points for tests
-        session_manager: Any = None,
-        retrieval_client: AsyncRetrievalClient | None = None,
     ) -> None:
-        if session_manager is not None and agent_participant_variable is not None:
-            raise ValueError(
-                "agent_participant_variable= has no effect with an injected "
-                "session_manager=; pass it to your SessionManager instead"
-            )
         self.agent_id = agent_id
         # Full-override for Beacon's AiAgentParticipant block; None = this
         # runtime's label (see _resolve_agent_participant_variable).
@@ -263,7 +267,7 @@ class GoogleAdkAdapter:
             dict(agent_participant_variable) if agent_participant_variable is not None else None
         )
         # Soft, non-fatal nudge: the Google ADK is imported lazily inside the
-        # tool factories (make_start_session_tool / make_context_retrieval_tool), so
+        # tool factories (make_context_retrieval_tool / make_get_context_pack_tool), so
         # construction and the pure-ingest/callback path work without it. But if
         # it is missing, warn HERE — at a predictable point — rather than letting
         # the failure surface mid-turn deep inside a tool factory. find_spec does
@@ -272,47 +276,31 @@ class GoogleAdkAdapter:
         if importlib.util.find_spec(_SDK_MODULE) is None:
             warnings.warn(
                 f"{_SDK_MODULE} is not installed. GoogleAdkAdapter's "
-                f"make_start_session_tool() and make_context_retrieval_tool() will fail "
+                f"make_context_retrieval_tool() and make_get_context_pack_tool() will fail "
                 f"until you install it:\n\n    {_SDK_INSTALL_HINT}\n\n"
                 "The per-turn callbacks and ingestion path work without it.",
                 stacklevel=2,
             )
-        # Per-turn owner identity is resolved via the _current_session_id
-        # ContextVar against the per-session owner map; _default_owner is the
-        # fallback for calls made outside any turn (bootstrap / single-user /
-        # direct test calls). The owner_id setter below routes here.
-        self._default_owner = owner_id
-        self._session_owners: dict[str, str] = {}
-        # _allowed_pack_ids is the fetched list of authorized contextPackIds
-        # a given agent can utilize. _allowed_context_pack_list is a formatted
-        # string to be appended to system instructions with _allowed_pack_ids
-        # and their descriptions.
-        # The allowed context pack list instructions is defaulted to the marker block
-        # and overwritten on a successful fetch with context pack list.
-        self._allowed_pack_ids: set[str] = set()
-        self._allowed_context_pack_list: str = f"{_CONTEXT_PACK_LIST_MARKER}\n{{}}"
-        # Cached pack-id -> catalog version. Populated from the fetched catalog
-        # (ints only, never nulls or bools) so the get_context_pack handler can
-        # fill it in for the model when the model omits context_pack_version
-        # (enforcing the MUST declared in CONTEXT_PACK_VERSION_GUIDANCE at the
-        # SDK boundary). Patched on status=version_expired so subsequent calls
-        # pin to the new revision without a catalog refresh.
-        self._pack_versions: dict[str, int] = {}
+        # The agent's fetched context-pack catalog (see _PackCatalog), shared
+        # by every user of this adapter: the catalog is per agent. Refetched
+        # at each conversation-open on that session's connection; a failed
+        # fetch keeps the previous catalog. Versions are patched on
+        # status=version_expired so later calls pin to the new revision
+        # without a refetch. Until a fetch succeeds it is the empty marker block.
+        self._pack_catalog = _PackCatalog()
         # W2b — per-conversation config surface. `on_conversation_start` (set via
         # `hooks()`) is the customer-supplied callback invoked once at each
         # conversation-open; whatever mapping it returns is stashed per session
-        # in `_session_configs`, mirroring `_session_owners`. Recognised keys:
-        # owner_id (bound via set_owner), dataspace, system_prompt_override, and
-        # a per-conversation context_mode (expanded into the private injection
-        # flags at merge — see _merge_session_config). Empty until a hook is
-        # registered, so this is a pure no-op for callers that never touch hooks().
+        # in `_session_configs`. Recognised keys: dataspace,
+        # system_prompt_override, and a per-conversation context_mode (expanded
+        # into the private injection flags at merge — see
+        # _merge_session_config). The owner is never config: it comes from the
+        # session's bound auth. Empty until a hook is registered, so this is a
+        # pure no-op for callers that never touch hooks().
         self._on_conversation_start: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None
         self._session_configs: dict[str, dict[str, Any]] = {}
-        self._owner_type_override = owner_type
-        # Opt-in HTTP observability. When set, _ensure_clients builds
-        # observer-wired httpx clients and tracks them in _owned_http_clients so
-        # close() can aclose() them (the core clients won't, since we inject
-        # them via client= → their _owns_client is False).
+        # Opt-in HTTP observability. When set, every connection sends through
+        # the one shared httpx client _make_shared_http wires to the observer.
         self._http_observer = http_observer
 
         # context_mode is the whole public surface; _resolve_construction_mode
@@ -329,88 +317,56 @@ class GoogleAdkAdapter:
         dataspace = dataspace or os.environ.get("CDP_DATASPACE") or "default"
         self._dataspace = dataspace
 
-        if auth is not None:
-            self._auth: ContextAuth | ApiKeyAuth | None = auth
-        elif agent_api_key:
-            # Demo / platform-hosted path: build ApiKeyAuth from the single key.
-            # secret_server_url="" lets ApiKeyAuth fall back to its env var; it
-            # fails closed on first fetch if neither is set. The bundle carries
-            # the agentId, but the adapter still uses the agent_id passed above
-            # (explicit wins; the bundle's is a fallback resolved post-fetch via
-            # auth.agent_id — see the DEVELOPER_GUIDE api-key section).
-            self._auth = ApiKeyAuth(
-                agent_api_key,
-                secret_server_url=secret_server_url or None,
-            )
-        elif private_key and consumer_key and subject and login_url:
-            self._auth = ContextAuth(
-                private_key=private_key,
-                consumer_key=consumer_key,
-                subject=subject,
-                login_url=login_url,
-            )
-        elif session_manager is None:
-            raise ValueError(
-                "GoogleAdkAdapter requires auth. Pass agent_api_key=\"<key>\" (demo "
-                "api-key path), auth=ContextAuth(...)/ApiKeyAuth(...), or inline "
-                "private_key/consumer_key/subject/login_url. "
-                "For tests, inject session_manager= directly."
-            )
-        else:
-            self._auth = None
-
-        # owner_type defaults to the auth class's advertised value (individual
-        # for service-account auth, employee for interactive user auth) when the
-        # caller doesn't pass one explicitly.
-        self._owner_type = (
-            self._owner_type_override
-            if self._owner_type_override is not None
-            else getattr(self._auth, "default_owner_type", "individual")
-        )
-
-        # Per-session AsyncSessionManager instances. Managers share the two HTTP
-        # clients (built once in _ensure_clients) but each owns its own
+        # Per-(session, owner, connection) AsyncSessionManager instances.
+        # Managers share their connection's clients but each owns its own
         # owner/session state, so concurrent turns for different users never
-        # stomp one another. Keyed by ADK session id; LRU-capped to bound memory
-        # for long-lived servers (mirrors PR #20's _SHARED_POLICY_STATE fix).
-        self._managers: OrderedDict[str, AsyncSessionManager] = OrderedDict()
+        # stomp one another; keying by owner and connection keeps one owner's
+        # records on the connection (token) that owner's turn runs on.
+        # LRU-capped to bound memory for long-lived servers.
+        self._managers: OrderedDict[tuple[str, str, str], AsyncSessionManager] = OrderedDict()
         self._MGR_CAP = 1024
         # Strong refs to in-flight manager.close() tasks scheduled on eviction,
         # so the event loop can't GC them mid-drain (bare create_task is only
         # weakly referenced). Discarded via done-callback when each completes.
         self._eviction_tasks: set[Any] = set()
 
-        if session_manager is not None:
-            # Single-manager / test / advanced mode: one injected manager backs
-            # every session. This mode is NOT multi-user race-safe (the injected
-            # manager's owner state is shared); it is intended for single-owner
-            # tests and callers that manage their own manager. Production uses
-            # the auth path below, which builds a distinct manager per session.
-            self._injected_mgr: AsyncSessionManager | None = session_manager
-            self._client: AsyncIngestionClient | None = None
-            self._retrieval = retrieval_client
-        else:
-            # Clients will be initialised on first turn once we have a token + base_url
-            self._injected_mgr = None
-            self._client = None
-            self._retrieval = None
+        # One connection per bound auth (bind_auth / auth=), opened on first
+        # use, all sending through one shared cookie-free HTTP client.
+        # owner_type defaults to each auth's advertised value. Who may use a
+        # session is Beacon's call; the adapter only routes a bound session to
+        # its auth's connection. The app owns each auth's lifetime (release).
+        self._conns = AdapterConnections(
+            _NAME,
+            use_async=True,
+            dataspace=dataspace,
+            owner_type=owner_type,
+            on_close=self._close_connection,
+            last_session=self._last_session_of,
+            http_factory=self._make_shared_http,
+        )
+        self._users = self._conns.users
+        # Session id -> (connection key, owner) for sessions bound with
+        # bind_auth(), and the auth each is bound to. Callbacks and tools only
+        # see the session id, so this is how they find the turn's connection.
+        # A released auth's key no longer resolves, which blocks the session
+        # until it is bound again. Entries go with end_session().
+        self._session_keys: dict[str, tuple[str, str]] = {}
+        self._session_auths: dict[str, PerCallAuth] = {}
+        # One session serves one owner: the owner a session was first bound
+        # to. It outlives release() (a re-signed-in user gets the session
+        # back; another owner is refused) and goes with end_session().
+        self._session_owners: dict[str, str] = {}
+        # Sessions in the order they were last written (oldest first): the
+        # owner's most recent one is a session_id-less call's fallback, even
+        # after the owner signs in again with a new auth.
+        self._written: OrderedDict[str, None] = OrderedDict()
+        # owner_id= passed to apply() before the session was bound; checked
+        # by bind_auth against a UserContextAuth's user (ignored otherwise).
+        self._pending_owner_ids: dict[str, str] = {}
 
-        # httpx clients we built + injected (observer path). The core clients set
-        # _owns_client=False when handed a client=, so they won't close these —
-        # we close them ourselves in close(). Empty unless http_observer is set.
-        self._owned_http_clients: list[Any] = []
         # Server-side context_pack_instruction prompt, fetched on
         # a session's first model call and pinned for that session.
         self._context_pack_prompt = SessionPrompt(CONTEXT_PACK_INSTRUCTION)
-        # Serialises first-turn client construction. The adapter is a shared
-        # singleton with interleaved per-user turns; without this, two turns that
-        # both reach their first turn before either finishes aget_token() would
-        # each build a client pair and the second would orphan the first — a
-        # leaked httpx socket pair on the observer path. Created lazily inside
-        # _ensure_clients (a Lock must bind to the running event loop, which may
-        # not exist at construction), guarded so the lazy-create itself is
-        # await-free and therefore atomic under asyncio's single-threaded scheduling.
-        self._ensure_clients_lock: Any = None
 
         # Tracks which ADK session IDs have had their Beacon lifecycle set up
         self._sessions_initialised: set[str] = set()
@@ -445,59 +401,125 @@ class GoogleAdkAdapter:
 
     @property
     def owner_id(self) -> str | None:
-        """The owner bound to the turn running in the current asyncio task.
+        """The owner of the turn running in the current asyncio task (read-only).
 
-        Resolves via the ``_current_session_id`` ContextVar against the
-        per-session owner map, so concurrent turns for different users each see
-        their own owner. Falls back to ``_default_owner`` (the construction-time
-        value, updated by ``set_owner`` when called outside any turn) for
-        bootstrap / single-user / direct calls.
+        Resolves via the ``_current_session_id`` ContextVar to the owner of the
+        auth bound to that session (:meth:`bind_auth`): ``auth.xid`` for a
+        ``ContextAuth`` / ``ApiKeyAuth``, ``auth.user_id`` for a
+        ``UserContextAuth``. Concurrent turns for different users each see
+        their own owner.
 
-        May be ``None`` when no owner has been resolved yet — the adapter is
-        constructed without an ``owner_id`` (the modern per-conversation path)
-        and neither a hook, the ``session.user_id`` auto-detect, nor a direct
-        ``set_owner`` has bound one for this turn. Callers that pass the owner to
-        Beacon must treat ``None`` as "identity unknown → skip"; the single
-        upstream gate is ``_manager_for`` (returns ``None`` for an unknown
-        owner), so every downstream ingest/get_context/add_participant already
-        no-ops best-effort. Never send ``None`` to Beacon as an owner.
+        ``None`` outside a turn, or for a session with no bound auth; such a
+        session records and reads nothing (``_manager_for`` refuses to build a
+        manager without an owner and connection), so ``None`` never reaches
+        Beacon as an owner.
 
-        This is a read-only resolution — it never creates or evicts a session
-        manager, so it is safe to read from the sync thread-pool contexts ADK
-        uses to run tools (which have no running event loop).
+        A plain dict read — it never creates or evicts a session manager, so
+        it is safe from the sync thread-pool contexts ADK runs tools on.
         """
-        sid = _current_session_id.get()
-        if sid is not None:
-            owner = self._session_owners.get(sid)
-            if owner is not None:
-                return owner
-        return self._default_owner
-
-    @owner_id.setter
-    def owner_id(self, value: str | None) -> None:
-        # Back-compat: __init__ and callers that assign owner_id directly land
-        # on the default owner. set_owner() is the turn-aware path.
-        self._default_owner = value
+        return self._owner_for_session(_current_session_id.get())
 
     @property
-    def _owner_participant_id(self) -> str:
+    def _owner_participant_id(self) -> str | None:
         """Beacon participant id for the current owner — always derived, never stored."""
         return self.owner_id
 
+    def _owner_for_session(self, session_id: str | None) -> str | None:
+        """The owner ``session_id``'s turns run for (``None``: no bound auth)."""
+        binding = self._user_binding(session_id)
+        return binding[1] if binding is not None else None
+
+    # ── Connections (one per bound auth) ──────────────────────────────────────
+
+    def _user_binding(self, session_id: str | None) -> tuple[str, str] | None:
+        """``(connection key, owner)`` if :meth:`bind_auth` routed ``session_id`` to an auth.
+
+        A plain dict read: safe from the sync tool threads ADK runs tools on.
+        """
+        return self._session_keys.get(session_id) if session_id else None
+
+    def _conn_for_session(self, session_id: str | None) -> Connection | None:
+        """The connection ``session_id``'s calls run on, without opening one.
+
+        The bound auth's connection; ``None`` for a session with no bound
+        auth, or once that auth was released.
+        """
+        binding = self._user_binding(session_id)
+        return self._conns.lookup(binding[0]) if binding is not None else None
+
+    def _last_session_of(self, owner: str) -> str | None:
+        """The session ``owner`` last wrote through (a ``session_id``-less call's fallback).
+
+        Keyed on the session's owner, not on a connection, so it survives a
+        re-sign-in (a new auth object for the same owner) and manager eviction.
+        """
+        for sid in reversed(self._written):
+            if self._session_owners.get(sid) == owner:
+                return sid
+        return None
+
+    def _mark_written(self, session_id: str) -> None:
+        self._written[session_id] = None
+        self._written.move_to_end(session_id)
+
+    def _make_shared_http(self) -> Any:
+        """The one httpx client every connection sends through (observer-wired if set)."""
+        event_hooks = self._make_event_hooks() if self._http_observer is not None else None
+        return shared_http_client(event_hooks)
+
+    async def _close_connection(self, conn: Connection) -> None:
+        """on_close: flush the connection's unfinished turns, then close its managers."""
+        await self._drain_flush_tasks()
+        for sid, (key, _owner) in list(self._session_keys.items()):
+            if key == conn.key and self._buffers.get(sid):
+                records = self._take_turn(sid)
+                await self._async_ingest(sid, records, conn=conn)
+        keys = [k for k in self._managers if k[2] == conn.key]
+        await self._close_managers([self._managers.pop(k) for k in keys])
+
+    async def _drain_eviction_tasks(self) -> None:
+        """Wait for manager closes the manager-cache LRU scheduled."""
+        if self._eviction_tasks:
+            await asyncio.gather(*list(self._eviction_tasks), return_exceptions=True)
+
+    async def _drain_flush_tasks(self) -> None:
+        """Wait for background flushes (aborted-turn salvage) before closing what they use."""
+        while self._flush_tasks:
+            await asyncio.gather(*list(self._flush_tasks), return_exceptions=True)
+
+    async def _close_managers(self, managers: list[AsyncSessionManager]) -> None:
+        for mgr in managers:
+            try:
+                await mgr.close()
+            except Exception:
+                logger.exception("[ADK] session manager close failed; continuing")
+
     # ── Per-session manager resolution ────────────────────────────────────────
+
+    def _manager_key(
+        self, session_id: str | None, conn: Connection | None = None
+    ) -> tuple[str, str, str] | None:
+        """``(session, owner, connection key)`` of ``session_id``'s manager."""
+        if session_id is None:
+            return None
+        if conn is None:
+            conn = self._conn_for_session(session_id)
+            owner = self._owner_for_session(session_id)
+        else:
+            owner = self._session_owners.get(session_id)
+        if conn is None or owner is None:
+            return None
+        return (session_id, owner, conn.key)
 
     def _peek_manager(self, session_id: str | None) -> AsyncSessionManager | None:
         """Return the manager already bound to ``session_id`` without creating one.
 
-        Read-only and loop-free — safe from any context. Returns the injected
-        manager in single-manager mode, the existing per-session manager if one
-        has been built, or ``None`` when nothing is bound yet.
+        Read-only and loop-free — safe from any context. Returns the existing
+        manager for the session's current owner and connection, or ``None``
+        when nothing is bound yet.
         """
-        if self._injected_mgr is not None:
-            return self._injected_mgr
-        if session_id is not None:
-            return self._managers.get(session_id)
-        return None
+        key = self._manager_key(session_id)
+        return self._managers.get(key) if key is not None else None
 
     def _resolve_agent_participant_variable(self) -> dict[str, Any]:
         """Beacon ``AiAgentParticipant`` block for a new manager: the caller's
@@ -508,77 +530,67 @@ class GoogleAdkAdapter:
             return dict(self._agent_participant_variable)
         return {**_AGENT_PARTICIPANT_VARIABLE, "AiAgentApiName": self.agent_id}
 
-    def _manager_for(self, session_id: str) -> AsyncSessionManager | None:
+    def _manager_for(
+        self, session_id: str, *, conn: Connection | None = None
+    ) -> AsyncSessionManager | None:
         """Resolve (or lazily build) the AsyncSessionManager for ``session_id``.
+
+        One manager per ``(session, owner, connection)``: the session's
+        connection is its bound auth's (:meth:`bind_auth`). ``conn`` overrides
+        it (a connection being closed flushes through it). Returns ``None``
+        when the session has no connection or no owner — the SINGLE upstream
+        gate that keeps an unbound session (or a released auth's) from ever
+        reaching Beacon (see the ``owner_id`` property docstring).
 
         Only called from async turn paths (ensure-conversation, ingest,
         get_context), which always run on the event loop — so LRU eviction can
         safely schedule ``close()`` on the loop. Never call this from a sync,
         loop-free context; use ``_peek_manager`` there.
         """
-        if self._injected_mgr is not None:
-            # Single-manager mode: rebind the injected manager's owner to the
-            # session's owner. Race-unsafe by construction (documented); fine for
-            # the single-owner tests and manual-manager callers that use it.
-            mgr = self._injected_mgr
-            resolved = self._session_owners.get(session_id, self._default_owner)
-            if resolved is not None:
-                # Only rebind when the adapter actually resolved an owner; a None
-                # (adapter built owner-less, no hook/set_owner yet) must not
-                # clobber the owner the injected manager was constructed with.
-                mgr._owner_id = resolved  # type: ignore[attr-defined]
-            self._managers[session_id] = mgr
-            self._managers.move_to_end(session_id)
-            return mgr
-
-        existing = self._managers.get(session_id)
+        if conn is None and self._conns.closed:
+            # A turn that outlived close() must not open a manager.
+            return None
+        key = self._manager_key(session_id, conn)
+        if key is None:
+            # No bound auth, or its auth was released. Refuse to build a
+            # manager: ingest / get_context / _ensure_conversation then no-op
+            # best-effort, and the next turn builds the manager once the
+            # session is bound (again).
+            return None
+        existing = self._managers.get(key)
         if existing is not None:
-            self._managers.move_to_end(session_id)
+            self._managers.move_to_end(key)
             return existing
-
-        if self._client is None:
-            # Clients not initialised yet (pre-first-turn on the auth path).
-            return None
-
-        owner = self._session_owners.get(session_id, self._default_owner)
-        if owner is None:
-            # No identity resolved for this session yet: the adapter was built
-            # without an owner_id (the modern per-conversation path) and neither
-            # a hook, the session.user_id auto-detect, nor a direct set_owner has
-            # bound one. Refuse to build a manager with a null owner — that would
-            # attribute this session's Beacon writes/reads to nobody. Returning
-            # None makes ingest / get_context / _ensure_conversation no-op
-            # best-effort; the next turn rebuilds the manager once an owner is
-            # bound. This is the SINGLE upstream gate that keeps a None owner
-            # from ever reaching Beacon (see the owner_id property docstring).
-            return None
-        mgr = AsyncSessionManager(
-            self._client,
-            agent_id=self.agent_id,
-            owner_id=owner,
-            owner_type=self._owner_type,
-            retrieval_client=self._retrieval,
-            agent_participant_variable=self._resolve_agent_participant_variable(),
-        )
-        self._managers[session_id] = mgr
+        if conn is None:
+            conn = self._conn_for_session(session_id)
+        assert conn is not None  # _manager_key returned a key
+        mgr = self._new_manager(session_id, key[1], conn)
+        self._managers[key] = mgr
         self._evict_managers_if_needed()
         return mgr
 
-    def _current_manager(self) -> AsyncSessionManager | None:
-        """Resolve the manager for the current turn's session (no-arg get_context path).
+    def _new_manager(
+        self, session_id: str, owner: str, conn: Connection
+    ) -> AsyncSessionManager:
+        # session_id= lets a manager rebuilt after LRU eviction re-run the
+        # Beacon lifecycle lazily on its first ingest (409 = success).
+        return AsyncSessionManager(
+            conn.ingest,
+            agent_id=self.agent_id,
+            owner_id=owner,
+            session_id=session_id,
+            owner_type=conn.owner_type,
+            retrieval_client=conn.retrieval,
+            agent_participant_variable=self._resolve_agent_participant_variable(),
+        )
 
-        Used by ``get_context()`` which takes no session argument. Prefers the
-        current turn's session; outside a turn, falls back to the injected
-        manager or (if exactly one session manager exists) that one.
+    def _current_manager(self) -> AsyncSessionManager | None:
+        """The current turn's session manager (built if needed), or ``None``.
+
+        ``None`` outside a turn and for a session with no bound auth.
         """
         sid = _current_session_id.get()
-        if sid is not None:
-            return self._manager_for(sid)
-        if self._injected_mgr is not None:
-            return self._injected_mgr
-        if len(self._managers) == 1:
-            return next(iter(self._managers.values()))
-        return None
+        return self._manager_for(sid) if sid is not None else None
 
     def _evict_managers_if_needed(self) -> None:
         """Bound the per-session manager map (LRU). Runs only on the event loop.
@@ -587,15 +599,13 @@ class GoogleAdkAdapter:
         in-flight flush is never cut off. Skips managers with pending tasks by
         moving them to the front and trying the next oldest.
         """
-        if self._injected_mgr is not None:
-            return  # single-manager mode never grows the map meaningfully
         while len(self._managers) > self._MGR_CAP:
-            evicted_sid = None
-            for sid, mgr in self._managers.items():
+            evicted_key = None
+            for key, mgr in self._managers.items():
                 if not getattr(mgr, "_pending_tasks", None):
-                    evicted_sid = sid
+                    evicted_key = key
                     break
-            if evicted_sid is None:
+            if evicted_key is None:
                 # Every manager is busy — don't cut off in-flight deliveries.
                 logger.warning(
                     "[ADK] manager cache at %d (cap %d) but all managers have "
@@ -603,14 +613,14 @@ class GoogleAdkAdapter:
                     len(self._managers), self._MGR_CAP,
                 )
                 return
-            mgr = self._managers.pop(evicted_sid)
-            # Keep the owner binding: it's a tiny string, and dropping it would
-            # silently re-default a merely-idle (e.g. paused) user's identity to
-            # _default_owner ("placeholder" on the shared singleton) → their next
-            # turn would ingest under the wrong owner. The manager is expensive
-            # and rebuildable; the identity is cheap and must not be lost. We do
-            # discard the lifecycle flag so the rebuilt manager re-runs setup.
-            self._sessions_initialised.discard(evicted_sid)
+            mgr = self._managers.pop(evicted_key)
+            # Keep the session's auth binding: it's cheap, and the app bound it
+            # (dropping it would silently stop a merely-idle user's session
+            # from recording). The manager is expensive and rebuildable. Keep
+            # the session's opened flag too: the conversation is already open,
+            # so a returning session must not re-inject context or re-fire
+            # on_conversation_start. The rebuilt manager knows its session_id
+            # and re-runs the Beacon lifecycle lazily on its first ingest.
             try:
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(mgr.close())
@@ -625,42 +635,6 @@ class GoogleAdkAdapter:
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def make_start_session_tool(self) -> Any:
-        """Return a ready-made ADK FunctionTool that binds this adapter to the user.
-
-        The LLM decides when to call it — pass it directly into LlmAgent's tools list::
-
-            agent = LlmAgent(..., tools=[adapter.make_start_session_tool()])
-
-        The tool's docstring is what the LLM sees as the tool description, so it
-        knows to call it when the user provides *their own* email address, not when
-        an email address appears in any other context.
-        """
-        _require_sdk("make_start_session_tool")
-        from google.adk.tools import FunctionTool
-
-        adapter = self
-
-        def start_session(customer_email: str) -> dict[str, str]:
-            """Bind this session to the customer's identity.
-
-            Call this tool exactly once per conversation, as soon as the user
-            provides their own email address. Do NOT call it with an email address
-            that belongs to someone else (e.g. an address the user wants to
-            forward something to, or a contact they are asking about).
-
-            Args:
-                customer_email: The email address the user has given as their own
-                    identity for this support session.
-
-            Returns:
-                Confirmation that the session is linked to the customer.
-            """
-            adapter.set_owner(customer_email)
-            return {"status": "success", "customerEmail": customer_email}
-
-        return FunctionTool(start_session)
-
     def make_context_retrieval_tool(self) -> Any:
         """Return an ADK FunctionTool that runs an owner-scoped memory read.
 
@@ -670,9 +644,10 @@ class GoogleAdkAdapter:
             agent = LlmAgent(..., tools=[*adapter.default_tools(), *my_tools])
 
         The tool's docstring is the LLM-visible description, so it drives *when*
-        the model reaches for memory. It resolves the owner from the adapter's
-        current identity (bound via :meth:`set_owner` / auto-detected from the
-        session), so the LLM never has to supply a customer ID.
+        the model reaches for memory. It reads with the auth bound to the
+        turn's session (:meth:`bind_auth`), whose owner it is, so the LLM never
+        supplies a customer ID. A session with no bound auth gets an empty
+        result.
         """
         _require_sdk("make_context_retrieval_tool")
         from google.adk.tools import FunctionTool
@@ -697,11 +672,16 @@ class GoogleAdkAdapter:
                 A dict with a ``userContext`` list of memory entries. An empty
                 list means we have no stored memory for this customer yet.
             """
-            context = await adapter.get_context()
+            sid = _current_session_id.get()
+            # No bound auth: nothing to read with (get_context would raise).
+            context = (
+                await adapter.get_context()
+                if adapter._user_binding(sid) is not None else None
+            )
             logger.info(
                 "[ADK] recall_customer_context: owner=%r session_id=%r topic=%r → has_context=%s",
                 adapter.owner_id,
-                _current_session_id.get(),
+                sid,
                 topic,
                 bool(context and context.get("userContext")),
             )
@@ -737,8 +717,8 @@ class GoogleAdkAdapter:
 
         Args:
             valid_pack_ids: the pack ids this agent advertises. If agent
-                cannot fetch self._allowed_pack_ids, an id outside this
-                set is rejected with ``{"status": "invalid_pack"}`` without a call.
+                has no fetched catalog for this turn's owner, an id outside
+                this set is rejected with ``{"status": "invalid_pack"}`` without a call.
             param_defaults: fixed pack ``params`` merged into every call. The
                 model's ``params`` override those keys. A non-empty ``query`` is
                 added as ``params["query"]`` only when ``params`` did not already
@@ -830,10 +810,11 @@ class GoogleAdkAdapter:
             # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when the
             # model omits ``context_pack_version`` and the cached catalog has
             # one for this pack, fill it in.
+            catalog = adapter._pack_catalog
             if context_pack_version is None:
-                context_pack_version = adapter._pack_versions.get(context_pack_id)
+                context_pack_version = catalog.versions.get(context_pack_id)
 
-            allowed = adapter._allowed_pack_ids or set(valid_pack_ids)
+            allowed = catalog.ids or set(valid_pack_ids)
             if context_pack_id not in allowed:
                 logger.info("[ADK] get_context_pack: invalid pack id %r", context_pack_id)
                 return {
@@ -861,16 +842,12 @@ class GoogleAdkAdapter:
 
             # Resolve the live client + this turn's conversation/owner the same way
             # the recall tool does. Any missing piece → best-effort not_ready.
-            try:
-                await adapter._ensure_clients()
-            except Exception as e:  # auth/token failure — degrade, never raise
-                logger.warning(
-                    "[ADK] get_context_pack: %r client init failed",
-                    context_pack_id, exc_info=True,
-                )
-                return not_ready(f"client init failed: {type(e).__name__}")
+            # The session reads only on its bound auth's connection.
+            conn = adapter._conn_for_session(_current_session_id.get())
+            if conn is None:
+                return not_ready("no open connection for this turn")
 
-            rc = adapter._retrieval
+            rc = conn.retrieval
             if rc is None:
                 return not_ready("no retrieval client")
 
@@ -896,7 +873,7 @@ class GoogleAdkAdapter:
                     adapter.agent_id,
                     context_pack_id,
                     params=sent,
-                    owner_type=adapter._owner_type,
+                    owner_type=conn.owner_type,
                     context_pack_version=context_pack_version,
                     timeout=timeout,
                 )
@@ -926,12 +903,13 @@ class GoogleAdkAdapter:
                 # pin from the cache and the catalog so the retry goes
                 # unpinned instead of re-sending the stale version.
                 latest = mismatch["version"]
+                owned = adapter._pack_catalog
                 if isinstance(latest, int) and not isinstance(latest, bool):
-                    adapter._pack_versions[context_pack_id] = latest
+                    owned.versions[context_pack_id] = latest
                 else:
-                    adapter._pack_versions.pop(context_pack_id, None)
-                adapter._allowed_context_pack_list = patch_pack_version_in_catalog(
-                    adapter._allowed_context_pack_list, context_pack_id, latest,
+                    owned.versions.pop(context_pack_id, None)
+                owned.block = patch_pack_version_in_catalog(
+                    owned.block, context_pack_id, latest,
                 )
                 return {
                     "status": "version_expired",
@@ -961,7 +939,9 @@ class GoogleAdkAdapter:
             )
         return FunctionTool(get_context_pack)
 
-    async def get_context_pack_instruction(self, session_id: str) -> str:
+    async def get_context_pack_instruction(
+        self, session_id: str, *, auth: PerCallAuth | None = None
+    ) -> str:
         """Return the context-pack instruction pinned for ``session_id``.
 
         The ``before_model`` callback from :meth:`callback_kwargs` already
@@ -971,10 +951,19 @@ class GoogleAdkAdapter:
         (``GET /api/v1/agentic/prompts/system/context_pack_instruction``);
         a miss or failure pins the bundled
         :data:`agentic_context.CONTEXT_PACK_INSTRUCTION` for that session.
-        Before the retrieval client exists (it is built on the first turn)
-        this returns the bundled text without pinning it.
+        A session with no retrieval client yet gets the bundled text without
+        pinning it, so a later call with a client still fetches.
+
+        Pass ``auth=`` to read on that auth's connection. Without it the
+        session's bound auth's connection is used; a session with no bound
+        auth gets the bundled text.
         """
-        return await self._context_pack_prompt.get(session_id, self._retrieval)
+        if auth is not None:
+            conn = await self._conns.read_connection(auth)
+        else:
+            conn = self._conn_for_session(session_id)
+        retrieval = conn.retrieval if conn is not None else None
+        return await self._context_pack_prompt.get(session_id, retrieval)
 
     def default_tools(self) -> list[Any]:
         """SDK-provided tools to spread into ``LlmAgent(tools=[...])``.
@@ -1038,8 +1027,8 @@ class GoogleAdkAdapter:
     # Config keys recognised in a hook return value / apply() call. Anything else
     # is stored verbatim (forward-compatible) but ignored by the adapter today.
     _CONFIG_KEYS = (
-        "owner_id",               # bound via set_owner at conversation-open
-        "dataspace",              # stored; NOT yet honored per-conversation (see note)
+        "owner_id",               # never stored: the owner is the bound auth's (see _merge_session_config)
+        "dataspace",             # stored; NOT yet honored per-conversation (see note)
         "system_prompt_override", # W2c — replaces the injected system instruction
         "context_mode",            # per-conversation context_mode; expanded at merge
         # The INTERNAL expansion of a per-conversation context_mode (see
@@ -1056,37 +1045,34 @@ class GoogleAdkAdapter:
     ) -> GoogleAdkAdapter:
         """Register per-conversation lifecycle hooks. Chainable; returns ``self``.
 
-        This is the modern, per-conversation configuration surface (2026-07-15
-        sync, "Option 2"). Instead of baking a single ``owner_id`` into the
-        adapter at construction — the customer's identity is different in every
-        conversation — the app registers ONE adapter and supplies the
-        per-conversation identity/config at conversation-open::
+        The per-conversation configuration surface. The app registers ONE
+        adapter and supplies per-conversation config at conversation-open (the
+        owner is not config: it comes from the auth bound with
+        :meth:`bind_auth`)::
 
-            adapter = GoogleAdkAdapter(agent_id="my-agent", auth=auth)  # no owner_id
+            adapter = GoogleAdkAdapter(agent_id="my-agent")
 
             def on_start(session_id: str, ctx: dict) -> dict:
-                # ctx carries {"session_id", "user_id", "current_owner"}.
-                # Resolve the customer for THIS conversation however you like
-                # (session lookup, request header, JWT claim, ...):
-                return {
-                    "owner_id": lookup_customer(ctx["user_id"]),
-                    "system_prompt_override": persona_for(session_id),  # optional
-                }
+                # ctx carries {"session_id", "user_id" (ADK's session.user_id,
+                # informational only), "current_owner" (the bound auth's owner)}.
+                return {"system_prompt_override": persona_for(session_id)}
 
             adapter.hooks(on_conversation_start=on_start)
 
         ``on_conversation_start`` is invoked exactly once per conversation, at
-        conversation-open (the first model call of an ADK session, and again if
-        the owner is re-identified mid-session — an owner switch re-opens the
-        Beacon conversation). It receives ``(session_id, ctx)`` and returns a
-        mapping of config for that conversation (see ``_CONFIG_KEYS``); return
-        ``None`` / ``{}`` to leave everything at the adapter defaults. The hook
-        runs BEFORE the Beacon conversation is created, so an ``owner_id`` it
-        returns scopes every write/read for the conversation from turn one.
+        conversation-open (the first model call of an ADK session after
+        :meth:`bind_auth`, and again after the session's owner signs in anew,
+        i.e. the session is bound to a new auth for the same owner). It receives
+        ``(session_id, ctx)`` and returns a mapping of config for that
+        conversation (see ``_CONFIG_KEYS``); return ``None`` / ``{}`` to leave
+        everything at the adapter defaults. It runs before the Beacon
+        conversation is created. An ``owner_id`` it returns is ignored (the
+        bound auth's owner wins); for a ``UserContextAuth`` session, one naming
+        anyone else is logged and dropped.
 
         Best-effort: an exception in the hook is logged and swallowed — a
         misbehaving hook never breaks the turn (the conversation falls back to
-        the adapter's default owner / config).
+        the adapter's default config).
 
         Note on ``dataspace``: it is accepted and stored per conversation, but
         NOT yet re-routed per conversation — the Beacon HTTP clients are built
@@ -1102,7 +1088,6 @@ class GoogleAdkAdapter:
         self,
         session_id: str,
         *,
-        owner_id: str | None = None,
         dataspace: str | None = None,
         system_prompt_override: str | None = None,
         **overrides: Any,
@@ -1110,42 +1095,67 @@ class GoogleAdkAdapter:
         """Imperatively set per-conversation config for a known session. Chainable.
 
         The push counterpart to :meth:`hooks` (pull). Use it when the app already
-        knows the customer at the moment it creates the ADK session and would
-        rather register the config directly than supply a callback::
+        knows the config at the moment it creates the ADK session::
 
-            adapter.apply(session_id, owner_id="dana@corp.com")
+            adapter.apply(session_id, system_prompt_override=persona)
 
         Merges into the same per-session config store the hook writes to, so a
         later turn picks it up at conversation-open identically. Safe to call
-        before the first turn (pre-seed) or during a live session; when it
-        changes the owner it re-arms the Beacon lifecycle so the next turn
-        rebuilds the session manager under the new owner. Only the keys you pass
+        before the first turn or during a live session. Only the keys you pass
         are touched; unknown ``overrides`` are stored verbatim.
+
+        The owner is not config: it is the auth bound with :meth:`bind_auth`.
+        An ``owner_id`` override is ignored; for a ``UserContextAuth`` session,
+        one naming anyone else raises ``ValueError`` (here if the session is
+        already bound, else at :meth:`bind_auth`).
         """
         config: dict[str, Any] = dict(overrides)
-        if owner_id is not None:
-            config["owner_id"] = owner_id
         if dataspace is not None:
             config["dataspace"] = dataspace
         if system_prompt_override is not None:
             config["system_prompt_override"] = system_prompt_override
-        self._merge_session_config(session_id, config)
+        self._merge_session_config(session_id, config, strict=True)
         return self
 
-    def _merge_session_config(self, session_id: str, config: dict[str, Any] | None) -> dict[str, Any]:
-        """Merge ``config`` into the per-session store and bind owner if present.
+    def _merge_session_config(
+        self, session_id: str, config: dict[str, Any] | None, *, strict: bool = False
+    ) -> dict[str, Any]:
+        """Merge ``config`` into the per-session store. Returns the merged config.
 
         Shared by the declarative hook path (:meth:`hooks`) and the imperative
-        push path (:meth:`apply`). Returns the merged config for this session.
-        Binding the owner goes through :meth:`set_owner` when we're inside the
-        session's turn (its ContextVar is set — the conversation-open path in
-        ``wrap_before_model``), so per-session rebind + buffer-patch + lifecycle
-        re-arm all reuse the audited turn-aware logic. Outside a turn (apply()
-        pre-seed before any turn), it writes the owner map directly and re-arms
-        the lifecycle so the first turn builds the manager under this owner.
+        push path (:meth:`apply`). ``owner_id`` is never stored: the owner is
+        the bound auth's (a ``ContextAuth``'s xid, a ``UserContextAuth``'s
+        user). For a ``UserContextAuth`` session, an ``owner_id`` naming anyone
+        else raises ``ValueError`` when ``strict`` (:meth:`apply`) and is
+        otherwise logged and dropped (a hook's return).
         """
         if not config:
             return self._session_configs.get(session_id, {})
+        if "owner_id" in config:
+            config = dict(config)
+            owner_id = config.pop("owner_id")
+            binding = self._session_keys.get(session_id)
+            if (
+                owner_id is not None
+                and binding is not None
+                and isinstance(self._session_auths.get(session_id), UserContextAuth)
+                and owner_id != binding[1]
+            ):
+                if strict:
+                    check_owner_id(owner_id, binding[1], _NAME)
+                logger.warning(
+                    "[ADK] ignoring owner_id=%r for session %r: it belongs to a "
+                    "signed-in user", owner_id, session_id,
+                )
+            elif owner_id is not None and binding is None:
+                # Not bound yet: bind_auth checks it against a
+                # UserContextAuth's user (and drops it otherwise).
+                self._pending_owner_ids[session_id] = owner_id
+            elif owner_id is not None:
+                logger.debug(
+                    "[ADK] ignoring owner_id=%r for session %r: the owner is the "
+                    "bound auth's", owner_id, session_id,
+                )
         # A per-conversation context_mode expands into the private bool flag
         # _config_flag reads, so the auto/manual override works through the same
         # turn-local lookup for this session. (The internal key can still be
@@ -1157,27 +1167,6 @@ class GoogleAdkAdapter:
             config = {"inject_at_open": iao, **config}
         merged = {**self._session_configs.get(session_id, {}), **config}
         self._session_configs[session_id] = merged
-
-        owner = config.get("owner_id")
-        if owner is not None:
-            if _current_session_id.get() == session_id:
-                # Inside this session's turn — reuse the turn-aware path (rebinds
-                # only this session, patches buffered records, re-arms open). Skip
-                # when the owner is already bound so a hook re-returning the same
-                # owner on a re-open turn doesn't redundantly re-patch the buffer.
-                if self.owner_id != owner:
-                    self.set_owner(owner)
-            elif self._session_owners.get(session_id) != owner:
-                # Pre-seed / cross-context push: bind the map directly and re-arm
-                # the lifecycle so the next turn rebuilds the manager as this owner.
-                self._session_owners[session_id] = owner
-                self._sessions_initialised.discard(session_id)
-                mgr = self._managers.get(session_id)
-                if mgr is not None:
-                    mgr._owner_id = owner  # type: ignore[attr-defined]
-                    mgr._session_id = None  # type: ignore[attr-defined]
-                    mgr._conversation_created = False  # type: ignore[attr-defined]
-                    mgr._session_created = False  # type: ignore[attr-defined]
         return merged
 
     def _open_conversation_config(self, session_id: str, callback_context: Any) -> dict[str, Any]:
@@ -1246,106 +1235,129 @@ class GoogleAdkAdapter:
         signal.signal(signal.SIGTERM, _handler)
 
     async def close(self) -> None:
-        """Drain every session manager, then close the shared HTTP client.
+        """Close every auth's connection.
 
-        AsyncSessionManager.close() only drains that manager's pending
-        deliveries — it never touches the shared client — so closing all
-        managers and then the client once is correct (no double-close). In
-        single-manager mode the same injected object may appear under several
-        session ids; close() is idempotent, but we dedupe by identity anyway to
-        keep the shutdown sequence unambiguous.
+        Each connection's unfinished turns are flushed and its managers closed
+        before its clients and the shared HTTP client close. Idempotent; later
+        turns record nothing and :meth:`bind_auth` raises.
         """
-        seen: set[int] = set()
-        managers = list(self._managers.values())
-        if self._injected_mgr is not None:
-            managers.append(self._injected_mgr)
-        for mgr in managers:
-            if id(mgr) in seen:
-                continue
-            seen.add(id(mgr))
-            await mgr.close()
+        async def prepare() -> None:
+            await self._drain_flush_tasks()
+            await self._drain_eviction_tasks()
+
+        async def leftovers() -> None:
+            # Flushes and manager-cache closes the connections' on_close
+            # started, and any manager left over, finished.
+            await self._drain_flush_tasks()
+            managers = list(self._managers.values())
+            self._managers.clear()
+            await self._close_managers(managers)
+            await self._drain_eviction_tasks()
+
+        # Each connection flushes its unfinished turns and closes its
+        # managers (on_close) before its clients (and the shared httpx
+        # client) close. Runs once; an overlapping close() waits for it.
+        await self._conns.aclose(prepare=prepare, finish=leftovers)
         self._context_pack_prompt.clear()
-        if self._client is not None:
-            await self._client.close()
-        # Close the httpx clients we injected for the observer path. The core
-        # clients won't (they set _owns_client=False when handed a client=), so
-        # this is where their sockets get released. Guarded so a client that was
-        # never opened (no first turn) can't break shutdown. Idempotent.
-        for http_client in self._owned_http_clients:
-            try:
-                await http_client.aclose()
-            except Exception:
-                logger.debug("owned http client aclose failed", exc_info=True)
-        self._owned_http_clients = []
 
-    def set_owner(self, owner_id: str) -> None:
-        """Bind the current turn's session to a specific user identity (e.g. email).
+    # ── Per-call auth (one connection per auth) ────────────────────────────────
 
-        Call as soon as the user's identity is known. Scopes all Beacon writes
-        and get_context calls to that user, enabling per-user multi-session memory.
+    async def bind_auth(self, session_id: str, auth: PerCallAuth) -> None:
+        """Run ``session_id``'s turns on ``auth``'s connection.
 
-        Turn-aware: when called inside a turn (the ``_current_session_id``
-        ContextVar is set — the auto-detect in ``wrap_before_model`` and the
-        ``start_session`` tool both run there), it rebinds *that session only*,
-        so a concurrent turn for another user is unaffected. When called outside
-        any turn (bootstrap / single-user), it updates the default owner.
+        ADK invokes the adapter's callbacks and tools itself, with only the
+        session in hand, so the auth can't ride along on each call. This is
+        where it is supplied instead (the ADK counterpart of the Claude
+        adapter's ``hooks(session_id, auth=)``). Call it before the session's
+        turn (e.g. right before ``runner.run_async(..., session_id=...)``).
+        Every Beacon call the turn makes — conversation open, ingest, recall,
+        context packs — then uses ``auth``'s token, and the owner is ``auth``'s
+        (a ``ContextAuth``'s ``xid``, a ``UserContextAuth``'s user id). Auths
+        share one HTTP pool; each keeps its own token. Repeat calls with the
+        same auth are cheap.
 
-        The owner is written to instance-level maps keyed by session id — never
-        to a ContextVar — because tools run in throwaway child-task contexts
-        whose ContextVar writes would not propagate back to the parent turn.
-
-        Any records already buffered under the old participant ID are patched
-        in-place so the correct owner ID is used when they are flushed.
+        One session serves one owner, until :meth:`end_session`. Binding it
+        to a new auth object for the same owner (the user signed in again,
+        e.g. after :meth:`release`) re-routes it to that auth's connection and
+        re-opens the conversation there; an auth for a different owner raises
+        ``ValueError`` (use a new ``session_id`` for that user). An
+        ``owner_id`` passed to :meth:`apply` before binding must match a
+        ``UserContextAuth``'s user. ``session_id`` is required. A session with
+        no bound auth records and reads nothing. An auth passed to
+        :meth:`release` raises ``RuntimeError``.
         """
-        old_participant_id = self._owner_participant_id  # read of the property, pre-change
+        if not session_id:
+            raise ValueError(f"{_NAME}.bind_auth: session_id is required")
+        user = require_auth(auth, f"{_NAME}.bind_auth")
+        _, owner, conn = await self._conns.resolve(session_id, None, user, last_session=False)
+        check_session_owner(session_id, self._session_owners.get(session_id), owner, _NAME)
+        if isinstance(user, UserContextAuth) and session_id in self._pending_owner_ids:
+            check_owner_id(self._pending_owner_ids[session_id], owner, _NAME)
+        self._pending_owner_ids.pop(session_id, None)
+        self._session_owners[session_id] = owner
+        bound = (conn.key, owner)
+        if self._session_keys.get(session_id) == bound:
+            self._session_auths[session_id] = user
+            return
+        if self._buffers.get(session_id):
+            if session_id in self._session_keys:
+                # Flush a lingering turn through the connection it was recorded on.
+                await self._on_turn_end_async(session_id)
+            else:
+                # Recorded before any auth was bound: it has no owner, so it is
+                # dropped (as its own turn-end would have) rather than posted
+                # under the auth being bound now.
+                dropped = self._take_turn(session_id)
+                logger.warning(
+                    "[ADK] dropped %d record(s) for session %s: buffered before "
+                    "any auth was bound to it (call bind_auth before the turn)",
+                    len(dropped), session_id,
+                )
+        self._session_keys[session_id] = bound
+        self._session_auths[session_id] = user
+        self._sessions_initialised.discard(session_id)
 
-        sid = _current_session_id.get()
-        if sid is not None:
-            # Rebind only this session. AsyncSessionManager unifies conversation
-            # and session under _session_id, so we null _session_id (not a
-            # phantom _conversation_id) to force a fresh lifecycle for the new
-            # owner on the next ingest/get_context.
-            self._session_owners[sid] = owner_id
-            mgr = self._managers.get(sid)
-            if mgr is not None:
-                mgr._owner_id = owner_id  # type: ignore[attr-defined]
-                mgr._session_id = None  # type: ignore[attr-defined]
-                mgr._conversation_created = False  # type: ignore[attr-defined]
-                mgr._session_created = False  # type: ignore[attr-defined]
+    async def release(self, auth: PerCallAuth) -> None:
+        """Close ``auth``'s connection (e.g. on logout, or when the end user leaves).
+
+        Flushes its unfinished turns, closes its managers and clients and
+        detaches them from ``auth``. Release is final for this ``auth``
+        object: a later :meth:`bind_auth` or ``auth=`` call with it raises.
+        Sessions bound to it are unbound (the adapter drops its references to
+        ``auth``) and record nothing until bound again with a new auth for the
+        same owner. Unknown or repeat calls are no-ops.
+        """
+        await self._conns.release(auth)
+        for sid in [s for s, a in self._session_auths.items() if a is auth]:
+            del self._session_auths[sid]
+            self._session_keys.pop(sid, None)
             self._sessions_initialised.discard(sid)
-        else:
-            # Bootstrap / single-user: update the fallback owner. Managers are
-            # built lazily per session and pick up the resolved owner then, so
-            # nothing else is needed on the pre-init path. Clear session-init
-            # state so any already-registered sessions re-run their lifecycle
-            # under the new default (preserves prior clear-on-rebind behaviour).
-            self._default_owner = owner_id
-            self._sessions_initialised.clear()
 
-        # Patch any buffered records that were written before the real owner was
-        # known — they will have the old placeholder participant ID. Record is
-        # frozen so we replace each matching entry with a corrected copy.
-        #
-        # CRITICAL: scope the patch to THIS turn's session when we're inside a
-        # turn. The buffer map is keyed by session id and holds records for every
-        # concurrent user; patching all of them would let one user's set_owner
-        # rewrite another user's still-buffered records to the wrong owner — the
-        # exact cross-attribution this whole change exists to prevent. Only on the
-        # bootstrap / single-user path (sid is None) do we patch every buffer.
-        new_participant_id = self._owner_participant_id  # read of the property, post-change
-        target_sids = [sid] if sid is not None else list(self._buffers.keys())
-        for session_id in target_sids:
-            records = self._buffers.get(session_id)
-            if not records:
-                continue
-            self._buffers[session_id] = [
-                record.model_copy(update={"participant_id": new_participant_id})
-                if record.participant_id == old_participant_id
-                else record
-                for record in records
-            ]
+    async def end_session(self, session_id: str) -> None:
+        """Flush ``session_id``'s unfinished turn and drop its state.
 
-        logger.debug("set_owner: bound owner %s (session=%s)", owner_id, sid)
+        Closes its managers and forgets its binding (:meth:`bind_auth`) and
+        config. The bound auth stays open (other sessions may use it; close it
+        with :meth:`release`). Local cleanup only — no Beacon call; a later
+        turn on the same ``session_id`` needs :meth:`bind_auth` again. Call it
+        from long-running servers so per-session state doesn't accumulate.
+        """
+        if self._buffers.get(session_id):
+            await self._on_turn_end_async(session_id)
+        keys = [k for k in self._managers if k[0] == session_id]
+        await self._close_managers([self._managers.pop(k) for k in keys])
+        self._sessions_initialised.discard(session_id)
+        self._session_keys.pop(session_id, None)
+        self._session_auths.pop(session_id, None)
+        self._session_owners.pop(session_id, None)
+        self._pending_owner_ids.pop(session_id, None)
+        self._written.pop(session_id, None)
+        self._session_configs.pop(session_id, None)
+        self._invocation_ids.pop(session_id, None)
+        prefix = f"{session_id}:"
+        for key in [k for k in self._tool_start_times if k.startswith(prefix)]:
+            del self._tool_start_times[key]
+        self._context_pack_prompt.forget(session_id)
 
     # ── context_mode facade ────────────────────────────────────────────────────
 
@@ -1425,6 +1437,8 @@ class GoogleAdkAdapter:
         participant_id: str,
         participant_type: str = "agent",
         role: str = "participant",
+        *,
+        auth: PerCallAuth | None = None,
     ) -> None:
         """Add a participant to the current Beacon conversation.
 
@@ -1440,23 +1454,29 @@ class GoogleAdkAdapter:
                 For humans: the user's identifier (e.g. ``"dana@company.com"``).
             participant_type: ``"agent"`` or ``"human"`` — defaults to ``"agent"``.
             role: Participant role — defaults to ``"participant"``.
+            auth: The auth to post with. Optional inside a bound turn (the
+                session's :meth:`bind_auth` auth is used); required outside
+                one, where the owner's last session is used.
+
+        Raises:
+            ValueError: outside a turn without ``auth=``.
         """
-        if self._client is None:
-            logger.warning("add_participant: no HTTP client available (test mode)")
+        resolved = await self._call_target(auth, build=False)
+        if resolved is None:
+            logger.warning("add_participant: no connection for this session")
             return
-        # Resolve the manager bound to the current turn's session (read-only —
-        # add_participant has no session argument). AsyncSessionManager unifies
-        # conversation and session under _session_id, so it serves as both ids.
-        mgr = self._peek_manager(_current_session_id.get())
+        owner, conn, mgr = resolved
+        # AsyncSessionManager unifies conversation and session under
+        # _session_id, so it serves as both ids.
         session_id = getattr(mgr, "_session_id", None)
         if not session_id:
             logger.warning("add_participant: conversation not yet initialised — call after first turn")
             return
         try:
-            await self._client.add_participants(
+            await conn.ingest.add_participants(
                 conversation_id=session_id,
                 session_id=session_id,
-                owner_id=self.owner_id,
+                owner_id=owner,
                 agent_id=self.agent_id,
                 participants=[{"id": participant_id, "type": participant_type, "role": role}],
             )
@@ -1464,7 +1484,9 @@ class GoogleAdkAdapter:
         except Exception as e:
             logger.warning("add_participant: failed to add %r: %s", participant_id, e)
 
-    async def get_context(self) -> dict[str, Any] | None:
+    async def get_context(
+        self, *, auth: PerCallAuth | None = None
+    ) -> dict[str, Any] | None:
         """Retrieve context for the current owner from Beacon.
 
         Beacon keys context on owner_id — profile facts are returned regardless
@@ -1472,11 +1494,60 @@ class GoogleAdkAdapter:
         in-session summary for the current conversation. Resolves the manager
         for the current turn's session (via the ``_current_session_id``
         ContextVar), so concurrent turns never read one another's owner state.
+
+        ``auth=`` is optional inside a bound turn (the session's
+        :meth:`bind_auth` auth is used). Outside a turn it is required, and
+        the read runs on the conversation that auth's owner last wrote
+        (``None`` if there is none). Returns ``None`` for a session with no
+        bound auth.
+
+        Raises:
+            ValueError: outside a turn without ``auth=``.
         """
-        mgr = self._current_manager()
-        if mgr is None:
+        resolved = await self._call_target(auth, build=True)
+        if resolved is None:
             return None
-        return await mgr.get_context()
+        return await resolved[2].get_context()
+
+    async def _call_target(
+        self, auth: PerCallAuth | None, *, build: bool
+    ) -> tuple[str, Connection, AsyncSessionManager] | None:
+        """``(owner, connection, manager)`` for a direct call, or ``None``.
+
+        Without ``auth``: the current turn's session manager, for a session
+        bound with :meth:`bind_auth`; outside a turn it raises ``ValueError``.
+        With ``auth``: a manager on that auth's connection for the current
+        turn's session or, outside a turn, for its owner's last session
+        (whichever of that owner's auths wrote it). An ``auth`` whose owner
+        isn't the session's raises ``ValueError``. ``build`` builds a missing
+        manager; otherwise (``add_participant``) one is built only for a
+        session whose conversation is already open.
+        """
+        sid = _current_session_id.get()
+        if auth is None:
+            if sid is None:
+                require_auth(None, _NAME)  # raises: auth= is required
+            binding = self._user_binding(sid)
+            if binding is None:
+                return None
+            assert sid is not None  # bound
+            if build or sid in self._sessions_initialised:
+                mgr = self._manager_for(sid)
+            else:
+                mgr = self._peek_manager(sid)
+            conn = self._conns.lookup(binding[0])
+            if mgr is None or conn is None:
+                return None
+            return binding[1], conn, mgr
+        sid_r, owner, conn = await self._conns.resolve(sid, None, auth)
+        if sid_r is None:
+            return None
+        check_session_owner(sid_r, self._session_owners.get(sid_r), owner, _NAME)
+        if build or sid_r in self._sessions_initialised:
+            mgr = self._manager_for(sid_r, conn=conn)
+        else:
+            mgr = self._managers.get((sid_r, owner, conn.key))
+        return (owner, conn, mgr) if mgr is not None else None
 
     # ─── Observability (HTTP event hooks) ─────────────────────────
 
@@ -1488,7 +1559,8 @@ class GoogleAdkAdapter:
         - ``{"phase": "response", callId, method, url, status, latencyMs,
           responseBody, timestamp}`` (on transport error: ``{..., error}``)
 
-        ``callId`` ties a request to its response. ``url`` is the path only
+        ``callId`` ties a request to its response. ``ownerId`` is the
+        owner (xid / signed-in user) a call was made for. ``url`` is the path only
         (query string dropped) so tokens/ids in params don't leak to the UI.
         ``requestBody``/``responseBody`` are the decoded payloads, size-capped
         (see ``_BODY_CAP``). Headers (which carry the bearer token) are NEVER
@@ -1510,6 +1582,7 @@ class GoogleAdkAdapter:
             await _emit({
                 "phase": "request",
                 "callId": request.extensions["am_call_id"],
+                "ownerId": owner_of_request(request),
                 "method": request.method,
                 "url": str(request.url.copy_with(query=None)),
                 "requestBody": self._decode_body(getattr(request, "content", None)),
@@ -1534,6 +1607,7 @@ class GoogleAdkAdapter:
             await _emit({
                 "phase": "response",
                 "callId": call_id,
+                "ownerId": owner_of_request(request),
                 "method": request.method,
                 "url": str(request.url.copy_with(query=None)),
                 "status": response.status_code,
@@ -1627,113 +1701,44 @@ class GoogleAdkAdapter:
         except Exception:
             return None
 
-    async def _ensure_clients(self) -> None:
-        """Lazily initialise the shared HTTP clients on first turn.
-
-        Only runs when credential-based auth is used. Fetches the token and
-        base_url from ContextAuth (which handles all refresh logic internally),
-        then builds the two clients and attaches the auth so future refreshes
-        propagate automatically. Per-session managers are built lazily in
-        ``_manager_for`` and share these clients. No-op after the first call.
-        """
-        if self._auth is None or self._client is not None:
-            return
-        # Lazily create the lock on the running loop (see __init__ note). This
-        # create-if-None is await-free, so it's atomic under asyncio — no two
-        # coroutines can each make a distinct lock.
-        if self._ensure_clients_lock is None:
-            self._ensure_clients_lock = asyncio.Lock()
-        async with self._ensure_clients_lock:
-            # Re-check under the lock: a racing first-turn may have built the
-            # clients while we awaited the lock. Without this, the loser would
-            # build (and, on the observer path, leak) a second client pair.
-            if self._client is not None:
-                return
-            token, base_url = await self._auth.aget_token()
-
-            # Observer path: build two httpx clients pre-wired with observability
-            # event hooks and inject them via the core clients' documented
-            # `client=` seam, so every Beacon request/response flows through the
-            # observer. The core clients set _owns_client=False for injected
-            # clients, so we track and close these ourselves in close(). None path
-            # (default) is unchanged: the core clients build their own bare client.
-            ingest_http = None
-            retrieve_http = None
-            if self._http_observer is not None:
-                import httpx
-
-                event_hooks = self._make_event_hooks()
-                ingest_http = httpx.AsyncClient(timeout=10.0, event_hooks=event_hooks)
-                retrieve_http = httpx.AsyncClient(timeout=10.0, event_hooks=event_hooks)
-                self._owned_http_clients = [ingest_http, retrieve_http]
-
-            client = AsyncIngestionClient(
-                base_url=base_url,
-                api_key=token,
-                dataspace=self._dataspace,
-                client=ingest_http,
-                auth=self._auth,
-            )
-            self._retrieval = AsyncRetrievalClient(
-                base_url=base_url,
-                api_key=token,
-                dataspace=self._dataspace,
-                client=retrieve_http,
-                auth=self._auth,
-            )
-            self._auth.attach(client)
-            self._auth.attach(self._retrieval)
-            # Assign self._client LAST: it is the sentinel other turns check
-            # (both the fast guard above and the re-check under the lock). Setting
-            # it only after the pair is fully built means a concurrent turn either
-            # sees None (and waits on the lock) or a fully-wired client — never a
-            # half-initialised one.
-            self._client = client
-
     # ── Callback wrappers ─────────────────────────────────────────────────────
 
     def wrap_before_model(self, existing: Callable | None = None) -> Callable:
         async def callback(callback_context: Any, llm_request: Any) -> Any:
             # Bind this turn's session id to the running task FIRST — before any
-            # await. Everything downstream (the owner auto-detect + set_owner,
-            # get_context, the tools ADK spawns as child tasks) resolves owner
-            # identity through this ContextVar, so it must be set before the
-            # first suspension point or a concurrent turn could run set_owner
-            # against the wrong (default) owner. See _current_session_id.
+            # await. Everything downstream (get_context, the tools ADK spawns as
+            # child tasks) resolves the session's bound auth and owner through
+            # this ContextVar, so it must be set before the first suspension
+            # point. See _current_session_id.
             session_id = self._get_session_id(callback_context)
             if session_id:
                 _current_session_id.set(session_id)
 
-            await self._ensure_clients()
-
-            # Auto-detect owner from session.user_id (set when session created with real email)
-            session = getattr(callback_context, "session", None)
-            user_id = getattr(session, "user_id", None)
-            logger.info(
-                "[ADK] wrap_before_model: adk_session_id=%s session.user_id=%r adapter.owner_id=%r mgr._session_id=%r",
-                session_id, user_id, self.owner_id,
-                getattr(self._peek_manager(session_id), "_session_id", "N/A"),
+            # The session runs on the auth bound to it (bind_auth); the owner
+            # is that auth's. ADK's session.user_id is never used as an owner.
+            logger.debug(
+                "[ADK] before_model: session=%s owner=%r", session_id, self.owner_id,
             )
-            if user_id and user_id not in ("user", "placeholder") and user_id != self.owner_id:
-                logger.info("[ADK] set_owner: %r → %r", self.owner_id, user_id)
-                self.set_owner(user_id)
 
             # Snapshot conversation-open state BEFORE _ensure_conversation
             # consumes it (that call adds session_id to _sessions_initialised).
             # This is the "first turn of the session" signal the context cadence
             # gate below keys on — read it here or it is always False. It also
             # gates _ensure_conversation, so the lifecycle setup and the
-            # open-turn injection share a single first-turn decision.
-            is_conversation_open = bool(session_id) and (
-                session_id not in self._sessions_initialised
+            # open-turn injection share a single first-turn decision. An
+            # unbound session never opens: it records and reads nothing, and
+            # its first turn after bind_auth is the open.
+            is_conversation_open = (
+                bool(session_id)
+                and self._user_binding(session_id) is not None
+                and session_id not in self._sessions_initialised
             )
 
             if is_conversation_open:
                 # W2b — per-conversation config. Fire the on_conversation_start
                 # hook (or read apply()-seeded config) BEFORE _ensure_conversation
-                # so a hook-supplied owner_id scopes the Beacon conversation from
-                # creation. May itself call set_owner, which re-arms open — but we
-                # already snapshotted is_conversation_open above, so the cadence
+                # so per-conversation config applies from creation.
+                # is_conversation_open was snapshotted above, so the cadence
                 # gates below stay stable for this turn.
                 if self._on_conversation_start is not None or session_id in self._session_configs:
                     self._open_conversation_config(session_id, callback_context)
@@ -1838,16 +1843,20 @@ class GoogleAdkAdapter:
            :meth:`get_context_pack_instruction`) goes right before the list,
            unless the agent's own instruction already contains it.
 
-           Caches the fetched CONTEXT PACK list into `_allowed_pack_ids`
-           to reuse on every turn after that session's open and assemble system instructions.
-           Refetches this list again at every session-start.
+           Caches the fetched CONTEXT PACK list as the agent's catalog
+           (``_pack_catalog``, shared by every user), reused on later turns to
+           assemble system instructions. Refetched, on the session's
+           connection, at each session-start.
 
            This is a deterministic (not LLM-decided) call for the SDK once
            to inject the list of authorized context packs a given agent can utilize.
         """
-        if is_conversation_open and self._retrieval is not None:
+        # The session's bound auth's connection (None: unbound or released).
+        conn = self._conn_for_session(session_id)
+        retrieval = conn.retrieval if conn is not None else None
+        if is_conversation_open and retrieval is not None:
                 try:
-                    new_context_pack_list = await self._retrieval.get_context_pack_list(agent_id=self.agent_id)
+                    new_context_pack_list = await retrieval.get_context_pack_list(agent_id=self.agent_id)
                     new_context_pack_id_map = {}
                     new_pack_versions: dict[str, int] = {}
                     if new_context_pack_list is not None:
@@ -1880,19 +1889,22 @@ class GoogleAdkAdapter:
                                 entry["version"] = version
                                 new_pack_versions[pack_id] = version
                             new_context_pack_id_map[pack_id] = entry
-                    self._allowed_pack_ids = set(new_context_pack_id_map)
-                    self._allowed_context_pack_list = (
-                        f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(new_context_pack_id_map)}"
+                    # One catalog per agent. A None fetch replaces it with an
+                    # empty one; a failed fetch (below) keeps the previous one.
+                    self._pack_catalog = _PackCatalog(
+                        set(new_context_pack_id_map),
+                        f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(new_context_pack_id_map)}",
+                        new_pack_versions,
                     )
-                    self._pack_versions = new_pack_versions
                 except Exception as e:
                     logger.warning(
                         "[ADK] _inject_context_pack_list failed: %s: %s",
                         type(e).__name__, e,
                     )
         # The instruction explains the catalog; with no packs it is only cost.
+        catalog = self._pack_catalog
         instruction = None
-        if self._allowed_pack_ids:
+        if catalog.ids:
             instruction = (
                 await self.get_context_pack_instruction(session_id)
                 if session_id else CONTEXT_PACK_INSTRUCTION
@@ -1910,7 +1922,7 @@ class GoogleAdkAdapter:
             parts = [current] if current else []
             if instruction and not self._context_pack_prompt.present_in(current, instruction):
                 parts.append(instruction)
-            parts.append(self._allowed_context_pack_list)
+            parts.append(catalog.block)
             config.system_instruction = "\n\n".join(parts)
         except Exception as e:
             logger.warning(
@@ -1923,8 +1935,11 @@ class GoogleAdkAdapter:
 
         Extracted from ``wrap_before_model`` so the callback stays under the
         cognitive-complexity budget. Best-effort: any failure is swallowed so a
-        memory read never blocks the turn.
+        memory read never blocks the turn. A session with no bound auth has
+        no owner to read for, so nothing is injected.
         """
+        if self._user_binding(session_id) is None:
+            return
         try:
             context = await self.get_context()
             # Beacon registers the conversation/participant asynchronously (the
@@ -2051,56 +2066,12 @@ class GoogleAdkAdapter:
                 event_type="user_message",
                 category="Message",
                 interaction_id=self._interaction_ids[session_id],
-                participant_id=self._owner_participant_id,
+                participant_id=self._owner_for_session(session_id),
                 content=user_text,
                 variable=None,
                 metadata={"source": "before_model_callback"},
                 timestamp=datetime.now(tz=timezone.utc),
             ))
-
-    def _on_after_model(self, callback_context: Any, llm_response: Any) -> None:
-        session_id = self._get_session_id(callback_context)
-        if not session_id:
-            return
-
-        text = self._extract_response_text(llm_response)
-        is_tool_call = self._is_tool_call(llm_response)
-        tokens = self._extract_tokens(llm_response)
-        interaction_id = self._interaction_ids.get(session_id, str(uuid4()))
-
-        if is_tool_call:
-            # Intermediate model output before a tool call — this is reasoning
-            if text:
-                self._buffer(session_id, Record(
-                    event_id=self._next_event_id(session_id, "step"),
-                    session_id=session_id,
-                    agent_id=self.agent_id,
-                    event_type="agent_reasoning",
-                    category="Trace",
-                    interaction_id=interaction_id,
-                    participant_id=self._agent_participant_id,
-                    content=None,
-                    variable={"OutputValueText": text},
-                    metadata={"source": "after_model_callback", **tokens},
-                    timestamp=datetime.now(tz=timezone.utc),
-                ))
-        else:
-            # Final model response — buffer and flush the whole turn
-            if text:
-                self._buffer(session_id, Record(
-                    event_id=self._next_event_id(session_id, "msg"),
-                    session_id=session_id,
-                    agent_id=self.agent_id,
-                    event_type="agent_response",
-                    category="Message",
-                    interaction_id=interaction_id,
-                    participant_id=self._agent_participant_id,
-                    content=text,
-                    variable=None,
-                    metadata={"source": "after_model_callback", **tokens},
-                    timestamp=datetime.now(tz=timezone.utc),
-                ))
-            self._on_turn_end(session_id)
 
     def _on_before_tool(self, tool: Any, args: dict, tool_context: Any) -> None:
         session_id = self._get_session_id_from_tool_context(tool_context)
@@ -2185,73 +2156,114 @@ class GoogleAdkAdapter:
                 session_id, len(records),
             )
 
-    def _on_turn_end(self, session_id: str) -> None:
-        """Sync path — only used when adapter is in sync mode."""
+    def _take_turn(self, session_id: str) -> list[Record]:
+        """Detach and return ``session_id``'s buffered turn."""
         records = list(self._buffers.pop(session_id, []))
         self._interaction_ids.pop(session_id, None)
         self._invocation_ids.pop(session_id, None)
-        if not records:
-            return
-        mgr = self._manager_for(session_id)
-        if mgr is not None:
-            mgr.ingest(records)
+        return records
 
     async def _on_turn_end_async(self, session_id: str) -> None:
         """Async path — awaits ingest so records are flushed before the turn returns."""
-        records = list(self._buffers.pop(session_id, []))
-        self._interaction_ids.pop(session_id, None)
-        self._invocation_ids.pop(session_id, None)
+        records = self._take_turn(session_id)
         if not records:
             return
         await self._async_ingest(session_id, records)
 
     async def _on_after_model_async(self, callback_context: Any, llm_response: Any) -> None:
-        """Async version of _on_after_model — awaits turn-end ingest directly."""
+        """Buffer the model's response; on the final response, end the turn.
+
+        Awaits the turn-end ingest directly so records are flushed before the
+        turn returns.
+        """
         session_id = self._get_session_id(callback_context)
         if not session_id:
             return
 
+        # SSE streaming calls this for every partial chunk too; ADK follows
+        # them with one complete response, so record (and end the turn) on that.
+        if getattr(llm_response, "partial", None) is True:
+            return
+
         text = self._extract_response_text(llm_response)
+        thought = self._extract_response_text(llm_response, thoughts=True)
         is_tool_call = self._is_tool_call(llm_response)
-        tokens = self._extract_tokens(llm_response)
         interaction_id = self._interaction_ids.get(session_id, str(uuid4()))
 
-        if is_tool_call:
-            if text:
-                self._buffer(session_id, Record(
-                    event_id=self._next_event_id(session_id, "step"),
-                    session_id=session_id,
-                    agent_id=self.agent_id,
-                    event_type="agent_reasoning",
-                    category="Trace",
-                    interaction_id=interaction_id,
-                    participant_id=self._agent_participant_id,
-                    content=None,
-                    variable={"OutputValueText": text},
-                    metadata={"source": "after_model_callback", **tokens},
-                    timestamp=datetime.now(tz=timezone.utc),
-                ))
-        else:
-            if text:
-                self._buffer(session_id, Record(
-                    event_id=self._next_event_id(session_id, "msg"),
-                    session_id=session_id,
-                    agent_id=self.agent_id,
-                    event_type="agent_response",
-                    category="Message",
-                    interaction_id=interaction_id,
-                    participant_id=self._agent_participant_id,
-                    content=text,
-                    variable=None,
-                    metadata={"source": "after_model_callback", **tokens},
-                    timestamp=datetime.now(tz=timezone.utc),
-                ))
-            await self._on_turn_end_async(session_id)
+        # Thoughts, and any text sent with a tool call ("Let me look that
+        # up…"), are agent_reasoning Traces. Only the final reply (no tool
+        # call) is an agent_response Message.
+        records: list[Record] = []
 
-    async def _async_ingest(self, session_id: str, records: list[Record]) -> None:
-        mgr = self._manager_for(session_id)
+        def reasoning(step: str) -> Record:
+            return Record(
+                event_id=self._next_event_id(session_id, "step"),
+                session_id=session_id,
+                agent_id=self.agent_id,
+                event_type="agent_reasoning",
+                category="Trace",
+                interaction_id=interaction_id,
+                participant_id=self._agent_participant_id,
+                content=None,
+                variable={"OutputValueText": step},
+                metadata={"source": "after_model_callback"},
+                timestamp=datetime.now(tz=timezone.utc),
+            )
+
+        if thought:
+            records.append(reasoning(thought))
+        if text and is_tool_call:
+            records.append(reasoning(text))
+        elif text:
+            records.append(Record(
+                event_id=self._next_event_id(session_id, "msg"),
+                session_id=session_id,
+                agent_id=self.agent_id,
+                event_type="agent_response",
+                category="Message",
+                interaction_id=interaction_id,
+                participant_id=self._agent_participant_id,
+                content=text,
+                variable=None,
+                metadata={"source": "after_model_callback"},
+                timestamp=datetime.now(tz=timezone.utc),
+            ))
+        if records:
+            # One model call's tokens, counted once: on its last record.
+            last = records[-1]
+            records[-1] = last.model_copy(update={
+                "metadata": {**last.metadata, **self._extract_tokens(llm_response)},
+            })
+        for record in records:
+            self._buffer(session_id, record)
+        if not is_tool_call:
+            await self._on_turn_end_async(session_id)
+            # The turn is over: stop task-scoped reads (owner_id, get_context
+            # without auth=, tools) from resolving to this session after it.
+            # Not reset with a token in before_model, because the turn's tools
+            # and this callback read it later in the same task.
+            if _current_session_id.get() == session_id:
+                _current_session_id.set(None)
+
+    async def _async_ingest(
+        self, session_id: str, records: list[Record], *, conn: Connection | None = None
+    ) -> None:
+        mgr = self._manager_for(session_id, conn=conn)
         if mgr is None:
+            if self._user_binding(session_id) is None:
+                logger.warning(
+                    "[ADK] dropped %d record(s) for session %s: no auth is bound "
+                    "to it (call bind_auth before the turn)",
+                    len(records), session_id,
+                )
+            elif conn is None and self._conn_for_session(session_id) is None:
+                logger.warning(
+                    "[ADK] dropped %d record(s) for session %s: its auth's "
+                    "connection is closed (bind_auth a new auth before the turn)",
+                    len(records), session_id,
+                )
             return
+        self._mark_written(session_id)
         try:
             await mgr.ingest(records)
             # ingest() delivers on a fire-and-forget background task. An
@@ -2274,13 +2286,16 @@ class GoogleAdkAdapter:
         convention used by the LangGraph and Claude adapters. Cross-session memory
         will work once Beacon's owner-level context cache is fixed on the server side.
 
-        Best-effort — never raises. Marks session as initialised either way so
-        this only runs once per session.
+        Best-effort — never raises. A session with no bound auth (or a released
+        one) is left unmarked, so its first turn after :meth:`bind_auth` still
+        opens the conversation. Otherwise marks it initialised so this runs
+        once per session (and connection).
         """
-        self._sessions_initialised.add(session_id)
         mgr = self._manager_for(session_id)
         if mgr is None:
             return
+        self._sessions_initialised.add(session_id)
+        self._mark_written(session_id)
         try:
             await mgr.create_session(session_id)
             logger.debug("_ensure_conversation: conv=%s session=%s owner=%s",
@@ -2343,12 +2358,18 @@ class GoogleAdkAdapter:
             return ""
         return ""
 
-    def _extract_response_text(self, llm_response: Any) -> str:
+    def _extract_response_text(self, llm_response: Any, *, thoughts: bool = False) -> str:
+        """The response's visible text, or (``thoughts=True``) its thought parts.
+
+        Gemini marks thinking parts with ``part.thought is True``; they are
+        reasoning, not text shown to the user.
+        """
         try:
             if llm_response.content and llm_response.content.parts:
                 return "".join(
                     p.text for p in llm_response.content.parts
                     if getattr(p, "text", None)
+                    and (getattr(p, "thought", None) is True) == thoughts
                 )
         except (AttributeError, KeyError, TypeError) as e:
             logger.warning(

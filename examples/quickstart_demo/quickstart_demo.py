@@ -4,7 +4,8 @@
 Three steps:
   1. pip install agent-context-sdk  (done by examples/setup.sh)
   2. UserContextAuth.login()      (browser-interactive OAuth + PKCE)
-  3. ClaudeAdapter(...).apply_to(ClaudeAgentOptions(...)) → claude_agent_sdk.query(...)
+  3. ClaudeAdapter(agent_id=...).apply_to(ClaudeAgentOptions(...), auth=auth)
+     → claude_agent_sdk.query(...), then release(auth) and close()
 
 Usage:
   python examples/quickstart_demo/quickstart_demo.py "hello"
@@ -47,8 +48,9 @@ async def main(user_input: str) -> None:
     from agentic_context import ClaudeAdapter
     from claude_agent_sdk import ClaudeAgentOptions, query
 
-    # Shared auth helper (see examples/_demo_auth.py). To swap to the
-    # service-account flow, change this import to ``build_auth_service_account``.
+    # Shared auth helper (see examples/_demo_auth.py). For the service-account
+    # flow, use ``build_auth_service_account`` instead: it returns a
+    # ContextAuth(aid=, xid=) whose owner is the xid, passed per call the same way.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from _demo_auth import anthropic_api_key, build_auth
 
@@ -56,18 +58,18 @@ async def main(user_input: str) -> None:
 
     # ─── QUICKSTART Step 2: credentials ───────────────────────────────
     auth = build_auth(agent_id)
-    # Same rule as interactive_agent: $BEACON_OWNER_ID wins, else the
-    # signed-in user's 005…, so both demos share one owner's memory.
-    owner_id = os.environ.get("BEACON_OWNER_ID") or auth.user_id
-    print(f"[auth] signed in as {auth.user_id} (owner_id={owner_id})")
+    # A signed-in user's turns are always owned by that user (same rule as
+    # interactive_agent), so both demos share one owner's memory.
+    owner_id = os.environ.get("BEACON_OWNER_ID")
+    if owner_id and owner_id != auth.user_id:
+        sys.exit(f"$BEACON_OWNER_ID={owner_id} is not the signed-in user "
+                 f"{auth.user_id}; unset it to use the signed-in user")
+    print(f"[auth] signed in as {auth.user_id} (owner_id={auth.user_id})")
 
     # ─── QUICKSTART Step 3: build the adapter and wire it into options ─
-    adapter = ClaudeAdapter(
-        agent_id=agent_id,
-        owner_id=owner_id,
-        auth=auth,
-        context_mode="auto",
-    )
+    # One shared adapter serves every signed-in user; each user's
+    # UserContextAuth goes per call (apply_to(..., auth=)).
+    adapter = ClaudeAdapter(agent_id=agent_id, context_mode="auto")
 
     session_id = f"quickstart-{uuid.uuid4().hex[:8]}"
     print(f"[session] {session_id}")
@@ -112,9 +114,7 @@ async def main(user_input: str) -> None:
         # auth/TLS errors) — the turn is otherwise silent until it finishes.
         extra_args={"debug-to-stderr": None} if os.environ.get("QUICKSTART_DEBUG") else {},
     )
-    options = adapter.apply_to(
-        options, session_id=session_id, owner_id=owner_id
-    )
+    options = adapter.apply_to(options, session_id=session_id, auth=auth)
 
     # ─── Drive one turn and print assistant messages ──────────────────
     print(f"\n[you] {user_input}")
@@ -131,6 +131,10 @@ async def main(user_input: str) -> None:
                 print(f"[done] turns={getattr(message, 'num_turns', '?')}")
     finally:
         shutil.rmtree(scratch_dir, ignore_errors=True)
+        # The app owns the user's lifecycle: release the auth when the user is
+        # done (final for that auth object), close the adapter at shutdown.
+        await adapter.release(auth)
+        await adapter.close()
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()

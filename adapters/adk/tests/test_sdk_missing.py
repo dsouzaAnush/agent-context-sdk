@@ -53,20 +53,14 @@ def test_require_sdk_is_noop_when_sdk_present() -> None:
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", ".*_UnionGenericAlias.*", DeprecationWarning)
         warnings.filterwarnings("ignore", ".*BaseAgentConfig.*", DeprecationWarning)
-        _require_sdk("make_start_session_tool")
+        _require_sdk("make_context_retrieval_tool")
 
 
 def test_constructor_warns_when_sdk_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     # find_spec returning None simulates an uninstalled SDK without importing it.
     monkeypatch.setattr(adapter_mod.importlib.util, "find_spec", lambda name: None)
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy", consumer_key="dummy",
-        subject="dummy@example.com", login_url="login.example.com",
-    )
     with pytest.warns(UserWarning) as record:
-        adapter_mod.GoogleAdkAdapter(agent_id="a", auth=auth)
+        adapter_mod.GoogleAdkAdapter(agent_id="a")
 
     text = str(record[0].message)
     assert _SDK_MODULE in text
@@ -76,15 +70,9 @@ def test_constructor_warns_when_sdk_missing(monkeypatch: pytest.MonkeyPatch) -> 
 def test_constructor_silent_when_sdk_present() -> None:
     # SDK present → construction must NOT emit the SDK-missing warning. (Other
     # unrelated warnings are ignored; we only assert none mention the SDK.)
-    from agentic_context import ContextAuth
-
-    auth = ContextAuth(
-        private_key="dummy", consumer_key="dummy",
-        subject="dummy@example.com", login_url="login.example.com",
-    )
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
-        adapter_mod.GoogleAdkAdapter(agent_id="a", auth=auth)
+        adapter_mod.GoogleAdkAdapter(agent_id="a")
 
     sdk_warnings = [w for w in record if _SDK_INSTALL_HINT in str(w.message)]
     assert not sdk_warnings, f"unexpected SDK-missing warning(s): {sdk_warnings}"

@@ -23,13 +23,19 @@ calls vs hooks). Walk them top-to-bottom when onboarding or debugging.
 - [`client_hooks_demo/`](client_hooks_demo/README.md) — `AgentContextClient` via
   hooks + MCP tools (Claude Agent SDK host in this demo).
 
-Both scripts use the SDK's auth classes to handle token issuance, so
-you never paste a bearer token:
+The demos use the SDK's auth classes (shared helpers in `_demo_auth.py`)
+to handle token issuance, so you never paste a bearer token:
 
-- `agentic_context.ContextAuth` (default in both demos) — JWT bearer
-  two-leg exchange, service-account identity.
-- `agentic_context.UserContextAuth.login()` (`--user-login`, basic demo
-  only for now) — OAuth + PKCE loopback, end-user identity.
+- `agentic_context.UserContextAuth.login()` (default) — OAuth + PKCE
+  loopback; the signed-in user's `005…` is the owner.
+- `agentic_context.ContextAuth(..., aid=, xid=)` — service-account JWT
+  bearer two-leg exchange for one end user: `aid` is `BEACON_AGENT_ID`,
+  `xid` is the owner id and becomes the owner. Used by
+  `interactive_agent --auth ent` (`--owner-id` or `BEACON_OWNER_ID`) and by
+  the `client_*` demos only when `--owner-id` is passed.
+
+Adapters take no credentials: the auth goes on every call (`auth=`), the
+app calls `release(auth)` when that user is done and `close()` at shutdown.
 
 ## Setup — do this once
 
@@ -69,10 +75,10 @@ BEACON_AGENT_ID=OtherAgent python examples/ace_basic_demo/ace_basic_demo.py list
 
 | Var | Who reads it |
 |---|---|
-| `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT` | both — JWT bearer flow (default); unused with `--user-login` |
-| `SF_CONSUMER_KEY`, `SF_LOGIN_URL` | both — needed for either auth flow |
-| `BEACON_AGENT_ID` | both — Beacon-registered agent id |
-| `BEACON_OWNER_ID` | both — Beacon owner; `--user-login` resolves it from the signed-in user instead |
+| `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT` | service-account `ContextAuth` flow only |
+| `SF_CONSUMER_KEY`, `SF_LOGIN_URL` | all — needed for either auth flow |
+| `BEACON_AGENT_ID` | all — Beacon-registered agent id (the auth's `aid`) |
+| `BEACON_OWNER_ID` | service-account flow — the end user (`ContextAuth` `xid`, the owner); with `UserContextAuth` the owner is the signed-in user |
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_MODEL` | `interactive_agent/` only (LLM gateway) |
 
 See `ace_agent.env.example` for inline descriptions and format rules

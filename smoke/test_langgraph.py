@@ -19,7 +19,7 @@ import pytest
 
 from harness import (
     AGENT_ID, OWNER_ID, SYSTEM_PROMPT, TOOL_NAME, TURNS,
-    Capture, FakeAuth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
+    Capture, fake_auth, LiveConfig, LiveContract, MockBeacon, RecordingPassThrough,
     SmokeContract, lookup_order, new_session_id, read_back, script_next,
 )
 
@@ -100,11 +100,9 @@ def build_graph(model: BaseChatModel):
 
 
 async def drive(model: BaseChatModel, capture: Capture, auth: Any) -> None:
-    async with LangGraphAdapter(
-        capture.agent_id, graph=build_graph(model), owner_id=capture.owner_id, auth=auth,
-    ) as adapter:
+    async with LangGraphAdapter(capture.agent_id, graph=build_graph(model)) as adapter:
         for turn in TURNS:
-            records = await adapter.run(turn.user, session_id=capture.session_id)
+            records = await adapter.run(turn.user, session_id=capture.session_id, auth=auth)
             replies = [r.content for r in records if r.event_type == "agent_response"]
             capture.replies.append(replies[-1] if replies else "")
 
@@ -116,7 +114,7 @@ async def drive(model: BaseChatModel, capture: Capture, auth: Any) -> None:
 def offline_capture() -> Capture:
     capture = Capture("langgraph", new_session_id("langgraph"), OWNER_ID, AGENT_ID)
     with MockBeacon(capture):
-        asyncio.run(drive(ScriptedChatModel(), capture, FakeAuth()))
+        asyncio.run(drive(ScriptedChatModel(), capture, fake_auth()))
     return capture
 
 

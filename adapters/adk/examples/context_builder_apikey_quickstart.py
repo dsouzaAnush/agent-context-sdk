@@ -6,10 +6,10 @@
 
 This is the drop-in an app hosted on the **Context Builder / Secret Manager**
 platform needs. The premise of that platform is *"the customer only gives you an
-API key"* — everything else (the Connected App private key, consumer key,
-subject, login URL, and the agent id) is vended by the Secret Manager off that
-one key. This file shows the minimum wiring that turns a bare ADK ``LlmAgent``
-into a memory-backed agent given nothing but the key.
+API key"* — the Connected App private key, consumer key, subject and login URL
+are vended by the Secret Manager off that one key. This file shows the minimum
+wiring that turns a bare ADK ``LlmAgent`` into a memory-backed agent given the
+key and the registered agent id.
 
 Pipeline the key travels through::
 
@@ -18,37 +18,43 @@ Pipeline the key travels through::
                                           ▼
     Secret Manager ◀── GET /api/secret ── ApiKeyAuth  (x-api-key: <key>)
     (context-builder-secrets-...)         returns bundle: privateKey /
-                                          consumerKey / subject / loginUrl /
-                                          agentId
+                                          consumerKey / subject / loginUrl
                                           │  ApiKeyAuth builds an inner
                                           ▼  ContextAuth, runs JWT → CDP exchange
-    Demo App ── "Enter User ID" ──▶ owner_id (per conversation, per turn)
+    Demo App ── "Enter User ID" ──▶ xid = the owner (one ApiKeyAuth per user)
     (context-builder-demo-...)      imports THIS wiring for memory
 
-Two facts drive the shape of the code below:
+Three facts drive the shape of the code below:
 
-  * **owner_id is per-conversation, not per-adapter.** The demo front-end has an
-    "Enter User ID" field — that value is the ``owner_id`` and it changes every
-    conversation. So we never bake it into the adapter; the ADK session carries
-    it as ``session.user_id`` and ``wrap_before_model`` auto-binds it on the
-    first turn. (Nothing to do here beyond creating ADK sessions with the real
-    user id.)
+  * **The adapter holds no credentials.** One ``GoogleAdkAdapter`` per agent,
+    built once at startup, serves every end user.
 
-  * **one API key ↔ one agent.** The Secret Manager maps each key to exactly one
-    agent, and the bundle carries that agent's ``agentId``. A multi-agent app
-    (the demo's handoff story) holds one key — and one adapter — per agent. See
-    ``build_agent`` below; call it once per key.
+  * **One auth per end user.** The demo front-end has an "Enter User ID" field —
+    that value is the ``xid`` (the owner). Each user gets one
+    ``ApiKeyAuth(api_key, aid=<agent id>, xid=<user id>)``, reused for all of
+    that user's conversations. Auths built from the same key share the
+    secret-server fetch and the JWT login; the CDP exchange is per user.
+
+  * **Bind before each turn.** ADK calls the adapter's callbacks and tools with
+    only the session in hand, so the app binds the session to its user's auth
+    with ``await adapter.bind_auth(session_id, auth)`` right before
+    ``runner.run_async(...)``. One session serves one owner.
+
+A multi-agent app (the demo's handoff story) holds one key — and one adapter —
+per agent; call ``build_adapter`` / ``build_agent`` once per agent.
 
 Run (live, against the real Secret Manager + Beacon)::
 
     export BEACON_API_KEY=...                        # the per-agent key
     export AGENTIC_CONTEXT_SECRET_SERVER_URL=https://<secret-manager-host>
+    export BEACON_AGENT_ID=...                        # registered agent id (aid)
+    export BEACON_OWNER_ID=demo-user                  # optional; a demo end user
     export GOOGLE_API_KEY=...                         # for the Gemini model
     cd adapters/adk && python examples/context_builder_apikey_quickstart.py
 
-Run (dry): with ``BEACON_API_KEY`` / ``AGENTIC_CONTEXT_SECRET_SERVER_URL`` unset
-the script prints what it *would* build and exits 0 — an import-and-wiring smoke
-test that needs no network and no secrets.
+Run (dry): with ``BEACON_API_KEY`` / ``AGENTIC_CONTEXT_SECRET_SERVER_URL`` /
+``BEACON_AGENT_ID`` unset the script prints what it *would* build and exits 0 —
+an import-and-wiring smoke test that needs no network and no secrets.
 """
 from __future__ import annotations
 
@@ -61,69 +67,63 @@ from agentic_context_adk import GoogleAdkAdapter
 
 
 # ---------------------------------------------------------------------------
-# The entire wiring: API key in → memory-backed adapter out.
+# The entire wiring: one adapter per agent, one auth per end user.
 # ---------------------------------------------------------------------------
 
 
-async def build_adapter(
-    api_key: str,
-    *,
-    secret_server_url: str | None = None,
-    context_mode: str = "auto",
-) -> GoogleAdkAdapter:
-    """Construct a memory adapter from nothing but a Context Builder API key.
+def build_adapter(agent_id: str, *, context_mode: str = "auto") -> GoogleAdkAdapter:
+    """Construct the memory adapter for one registered agent.
 
-    The customer's app calls this once per agent at startup. No private key, no
-    ``agent_id``, no Beacon URL — all of it is resolved from the key via the
-    Secret Manager.
+    The customer's app calls this once per agent at startup. No credentials —
+    each turn runs on the auth bound to its session (see :class:`UserAuths`).
+    No network I/O.
 
     Args:
-        api_key: the per-agent key issued by Context Builder.
-        secret_server_url: the Secret Manager base URL. Optional — if omitted,
-            ``ApiKeyAuth`` reads ``AGENTIC_CONTEXT_SECRET_SERVER_URL``. There is
-            no baked-in default; one of the two MUST be set or the first token
-            fetch raises ``ValueError`` (fail-closed by design).
+        agent_id: the registered agent id. Must match the ``aid`` of the auths
+            used with this adapter.
         context_mode: context behaviour — ``"auto"`` (default; fast context
             injected once at conversation open, then the agent drives deep
             recall via the tool) or ``"manual"`` (no auto-injection; you own
             retrieval). Leave ``"auto"`` for the demo.
-
-    Returns:
-        A ready ``GoogleAdkAdapter``. Its Beacon clients are built lazily on the
-        first turn (that's also when the ``/api/secret`` fetch happens), so this
-        function itself does no network I/O beyond nothing.
-
-    Note:
-        If you already know the ``agent_id`` (you registered the agent, so you
-        do), the whole thing collapses to a **one-liner** — pass the key
-        straight to the adapter and skip the manual ``ApiKeyAuth`` +
-        ``aget_token`` dance::
-
-            adapter = GoogleAdkAdapter(agent_id="agent1", agent_api_key=api_key)
-
-        This function takes the longer route only to *resolve* ``agent_id`` from
-        the bundle (useful when the caller doesn't know it up front). Both paths
-        build the same ``ApiKeyAuth`` under the hood.
     """
-    # 1. The key → bundle handshake. Lazy: no fetch happens here.
-    auth = ApiKeyAuth(api_key, secret_server_url=secret_server_url)
+    return GoogleAdkAdapter(agent_id=agent_id, context_mode=context_mode)
 
-    # 2. Resolve agent_id from the bundle. The adapter does NOT auto-read
-    #    auth.agent_id today, so we trigger the fetch and read it ourselves.
-    #    aget_token() runs the /api/secret download + the JWT → CDP exchange and
-    #    populates auth.agent_id. (If the key's bundle leaves agentId empty — as
-    #    the platform default key does — fall back to the env override, then to
-    #    a placeholder default so the demo still runs.)
-    await auth.aget_token()
-    agent_id = auth.agent_id or os.environ.get("BEACON_AGENT_ID") or "Agent_Data_Cloud"
 
-    # 3. The adapter. owner_id is intentionally omitted — it is per-conversation
-    #    and auto-detected from session.user_id (the demo's "Enter User ID").
-    return GoogleAdkAdapter(
-        agent_id=agent_id,
-        auth=auth,
-        context_mode=context_mode,
-    )
+class UserAuths:
+    """One ``ApiKeyAuth`` per end user, built on first use and reused.
+
+    The adapter keys connections by the auth object, so building a new auth per
+    request would run a new token exchange each time. Release a user's auth
+    when they are done (sign-out); release is final for that object, and a user
+    who comes back gets a new one.
+    """
+
+    def __init__(self, api_key: str, *, agent_id: str, secret_server_url: str | None = None) -> None:
+        self._api_key = api_key
+        self._agent_id = agent_id
+        # Optional — if omitted, ApiKeyAuth reads AGENTIC_CONTEXT_SECRET_SERVER_URL.
+        # There is no baked-in default; one of the two MUST be set or the first
+        # token fetch raises ValueError (fail-closed by design).
+        self._secret_server_url = secret_server_url
+        self._auths: dict[str, ApiKeyAuth] = {}
+
+    def get(self, user_id: str) -> ApiKeyAuth:
+        auth = self._auths.get(user_id)
+        if auth is None:
+            # Lazy: no fetch happens here. The first bind_auth / turn runs the
+            # /api/secret download and the JWT → CDP exchange.
+            auth = self._auths[user_id] = ApiKeyAuth(
+                self._api_key,
+                aid=self._agent_id,
+                xid=user_id,
+                secret_server_url=self._secret_server_url,
+            )
+        return auth
+
+    async def release(self, adapter: GoogleAdkAdapter, user_id: str) -> None:
+        auth = self._auths.pop(user_id, None)
+        if auth is not None:
+            await adapter.release(auth)
 
 
 def build_agent(adapter: GoogleAdkAdapter, *, name: str, instruction: str):
@@ -133,6 +133,7 @@ def build_agent(adapter: GoogleAdkAdapter, *, name: str, instruction: str):
     spread ``default_tools()`` into ``tools`` and unpack ``callback_kwargs()``.
     Everything memory-related (context injection, ingestion, the deep-recall
     tool) rides those two calls — the agent's own logic never mentions memory.
+    One agent serves every user: the user comes from the session's bound auth.
     """
     from google.adk.agents import LlmAgent  # imported here so dry-run needs no ADK
 
@@ -145,6 +146,20 @@ def build_agent(adapter: GoogleAdkAdapter, *, name: str, instruction: str):
     )
 
 
+async def run_turn(
+    adapter: GoogleAdkAdapter, runner, *, auth: ApiKeyAuth, user_id: str, session_id: str, text: str,
+) -> None:
+    """One user turn: bind the session to the user's auth, then run ADK."""
+    from google.genai import types  # imported here so dry-run needs no ADK
+
+    await adapter.bind_auth(session_id, auth)
+    message = types.Content(role="user", parts=[types.Part(text=text)])
+    async for _event in runner.run_async(
+        user_id=user_id, session_id=session_id, new_message=message,
+    ):
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Demo entrypoint — live if creds are present, dry otherwise.
 # ---------------------------------------------------------------------------
@@ -153,33 +168,44 @@ def build_agent(adapter: GoogleAdkAdapter, *, name: str, instruction: str):
 async def _main() -> int:
     api_key = os.environ.get("BEACON_API_KEY", "")
     secret_url = os.environ.get("AGENTIC_CONTEXT_SECRET_SERVER_URL", "")
+    agent_id = os.environ.get("BEACON_AGENT_ID", "")
+    user_id = os.environ.get("BEACON_OWNER_ID", "demo-user")
 
-    if not api_key or not secret_url:
+    if not api_key or not secret_url or not agent_id:
         print(
-            "DRY RUN — set BEACON_API_KEY + AGENTIC_CONTEXT_SECRET_SERVER_URL to "
-            "run live.\n"
-            "This example would, given only the key:\n"
-            "  1. ApiKeyAuth(key) → GET {secret_url}/api/secret (x-api-key) → bundle\n"
-            "  2. await auth.aget_token() → JWT→CDP exchange, resolves agent_id\n"
-            "  3. GoogleAdkAdapter(agent_id=<from bundle>, auth=auth) — no owner_id\n"
-            "  4. LlmAgent(tools=[*adapter.default_tools()], **adapter.callback_kwargs())\n"
-            "  5. owner_id arrives per conversation via session.user_id "
-            "(the demo's 'Enter User ID').\n"
+            "DRY RUN — set BEACON_API_KEY + AGENTIC_CONTEXT_SECRET_SERVER_URL + "
+            "BEACON_AGENT_ID to run live.\n"
+            "This example would:\n"
+            "  1. GoogleAdkAdapter(agent_id=<agent id>) — once per agent, no credentials\n"
+            "  2. LlmAgent(tools=[*adapter.default_tools()], **adapter.callback_kwargs())\n"
+            "  3. per end user: ApiKeyAuth(key, aid=<agent id>, xid=<user id>), reused\n"
+            "  4. per turn: await adapter.bind_auth(session_id, auth), then runner.run_async(...)\n"
+            "     (first use: GET {secret_url}/api/secret → bundle → JWT→CDP exchange)\n"
+            "  5. on sign-out: await adapter.release(auth); at shutdown: await adapter.close()\n"
             "Import + wiring OK."
         )
         return 0
 
-    adapter = await build_adapter(api_key, secret_server_url=secret_url)
+    adapter = build_adapter(agent_id)
     agent = build_agent(
         adapter,
         name="shopping_assistant",
         instruction="You are a helpful shopping assistant.",
     )
-    print(f"Live: adapter bound to agent_id={adapter.agent_id!r}; "
-          f"agent={agent.name!r} wired with memory tools + callbacks.")
-    print("Create ADK sessions with the real user id as session.user_id — "
-          "owner binding is automatic on the first turn.")
-    await adapter.close()
+    auths = UserAuths(api_key, agent_id=agent_id, secret_server_url=secret_url)
+    try:
+        # Binding runs the key → bundle → token exchange for this user, so a
+        # bad key or secret-server URL fails here rather than mid-turn.
+        await adapter.bind_auth("demo-session", auths.get(user_id))
+        print(f"Live: adapter for agent_id={adapter.agent_id!r}; "
+              f"agent={agent.name!r} wired with memory tools + callbacks; "
+              f"session 'demo-session' bound to user {user_id!r}.")
+        print("Per turn: await run_turn(adapter, runner, auth=auths.get(user_id), "
+              "user_id=..., session_id=..., text=...).")
+        await adapter.end_session("demo-session")
+        await auths.release(adapter, user_id)
+    finally:
+        await adapter.close()
     return 0
 
 

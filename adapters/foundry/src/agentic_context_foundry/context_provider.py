@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from agent_framework import ContextProvider
 
-from .adapter import session_messages
+from .adapter import _SOURCE_ID, session_messages
 from .transformer import RecordTransformer
 
 if TYPE_CHECKING:
@@ -28,71 +29,127 @@ _CAPTURE_KEYS = (
 logger = logging.getLogger(__name__)
 
 def collect_turn_records(capture: dict[str, Any], context: Any) -> list[Any]:
-    """Input + response messages + middleware, first event_id wins.
+    """One turn's records in chronological order, first event_id wins.
 
-    Final response comes from ``context.response``.
-    Chat middleware keeps intermediate reasoning; its final ``agent_response``
-    is skipped when the response already supplied one.
+    Order: input, then the response's tool steps (MAF prepends the
+    tool-calling messages to the final response), then middleware records the
+    response lacks, then the response's final reply. A client that returns
+    only the final message still gets its reasoning and tool records from the
+    middleware, ahead of the reply. Middleware reasoning or a middleware reply
+    the response already carries is skipped.
     """
     transformer = capture["transformer"]
     session_id = capture["session_id"]
     interaction_id = capture["interaction_id"]
-    records: list[Any] = list(capture.get("input_records") or [])
 
     response = getattr(context, "response", None) if context is not None else None
     messages = getattr(response, "messages", None) or []
     index = int(capture.get("history_len") or 0) + int(
         capture.get("input_message_count") or 0
     )
+    steps: list[Any] = []
+    replies: list[Any] = []
     for message in messages:
         if (getattr(message, "role", None) or "").lower() == "user":
             continue
-        records.extend(
-            transformer.from_message(message, session_id, interaction_id, index)
-        )
+        for record in transformer.from_message(message, session_id, interaction_id, index):
+            is_reply = getattr(record, "event_type", None) == "agent_response"
+            (replies if is_reply else steps).append(record)
         index += 1
 
-    chat_mw = capture.get("chat_mw")
-    func_mw = capture.get("func_mw")
-    if chat_mw is not None:
-        has_response = any(
-            getattr(record, "event_type", None) == "agent_response" for record in records
-        )
-        for record in chat_mw.records:
-            if has_response and getattr(record, "event_type", None) == "agent_response":
-                continue
-            records.append(record)
-    if func_mw is not None:
-        records.extend(func_mw.records)
-    return _dedupe(records)
+    reasoning = [
+        record.variable for record in steps
+        if getattr(record, "event_type", None) == "agent_reasoning"
+    ]
+    extras: list[Any] = []
+    for record in middleware_records(capture):
+        kind = getattr(record, "event_type", None)
+        if replies and kind == "agent_response":
+            continue
+        if kind == "agent_reasoning" and record.variable in reasoning:
+            continue
+        extras.append(record)
+    return _dedupe([*(capture.get("input_records") or []), *steps, *extras, *replies])
+
+
+def middleware_records(capture: dict[str, Any]) -> list[Any]:
+    """The chat + function middleware records, each list once.
+
+    The two middlewares normally share one list (chronological); captures
+    built with separate lists get chat records, then function records.
+    """
+    out: list[Any] = []
+    lists: list[list[Any]] = []
+    for key in ("chat_mw", "func_mw"):
+        records = getattr(capture.get(key), "records", None)
+        if records is not None and all(records is not seen for seen in lists):
+            lists.append(records)
+            out.extend(records)
+    return out
 
 
 class FoundryContextProvider(ContextProvider):
-    """Cross-session memory + Record capture for one ``FoundryAdapter``."""
+    """Cross-session memory + Record capture for one ``FoundryAdapter``.
+
+    Holds no auth: each turn runs on the auth passed to the ``stream()`` /
+    ``run()`` driving it, else the one its session is bound to
+    (``FoundryAdapter.bind_auth``). A turn with neither raises.
+    """
 
     after_run_once_per_turn = True
 
-    def __init__(self, adapter: "FoundryAdapter", *, owner_id: str | None = None) -> None:
-        super().__init__(source_id="agentic_context")
+    def __init__(self, adapter: "FoundryAdapter") -> None:
+        super().__init__(source_id=_SOURCE_ID)
         self._adapter = adapter
-        self._owner_id = owner_id
 
     async def before_run(self, *, agent: Any, session: Any, context: Any, state: dict[str, Any]) -> None:
+        adapter = self._adapter
+        session_id = session.session_id
+        # A legacy key (older versions wrote it to the session's state): drop
+        # it so it never applies to this or a later turn.
+        state.pop("owner_override", None)
+        # One turn at a time per session: refuse before touching the turn in flight.
+        adapter._check_no_turn_running(session_id)
+        owner_override = adapter._turn_owner_ids.pop(session_id, None)
+        # A turn left by a run that never finished (after_run runs only on success).
+        if session_id not in adapter._streaming:
+            await adapter._end_turn(session_id)
+        # Looked up per turn, never stored on the provider or in ``state``:
+        # the auth= of the stream() running this turn, else the session's
+        # binding (a direct agent.run). A released auth then raises rather
+        # than the turn falling back to another connection.
+        auth = adapter._turn_auths.pop(session_id, None) or adapter._bound_auth(session_id)
+        # The owner is the auth's: a ContextAuth / ApiKeyAuth ignores a
+        # stream(owner_id=), a UserContextAuth refuses a mismatched one.
+        owner, conn = await adapter._resolve_call(session_id, owner_override, auth)
+        capture: dict[str, Any] = {"session_id": session_id, "owner": owner, "conn": conn}
+        adapter._begin_turn(session_id, capture)
+        try:
+            await self._start_turn(agent, session, context, state, capture, auth)
+        except BaseException:
+            await adapter._end_turn(session_id)
+            raise
+
+    async def _start_turn(
+        self, agent: Any, session: Any, context: Any, state: dict[str, Any],
+        capture: dict[str, Any], auth: Any,
+    ) -> None:
         from .middleware import _ChatMiddleware, _FunctionMiddleware
 
         adapter = self._adapter
-        session_id = session.session_id
-        owner_override = state.pop("owner_override", None)
-        owner = owner_override or self._owner_id or adapter._owner_id
-        await adapter._manager(session_id, owner)
+        session_id, owner, conn = capture["session_id"], capture["owner"], capture["conn"]
+        # The turn delivers on this manager even if its user is released meanwhile.
+        capture["manager"] = await adapter._manager(session_id, owner, conn)
         adapter._agent_sessions[session_id] = session
 
-        n = adapter._turn.get(session_id, 0)
-        adapter._turn[session_id] = n + 1
-        interaction_id = f"turn-{session_id}-{n}"
+        # Unique per turn (not a counter), so a session resumed after
+        # end_session() never reuses an earlier turn's id in Beacon.
+        interaction_id = f"turn-{session_id}-{uuid4().hex[:12]}"
         transformer = RecordTransformer(adapter.agent_id, owner)
-        chat_mw = _ChatMiddleware(transformer, session_id, interaction_id)
-        func_mw = _FunctionMiddleware(transformer, session_id, interaction_id)
+        # One list for both, so the turn's records stay in the order they happened.
+        timeline: list[Any] = []
+        chat_mw = _ChatMiddleware(transformer, session_id, interaction_id, timeline)
+        func_mw = _FunctionMiddleware(transformer, session_id, interaction_id, timeline)
 
         history_len = len(session_messages(session))
         input_messages = list(getattr(context, "input_messages", None) or [])
@@ -106,28 +163,33 @@ class FoundryContextProvider(ContextProvider):
             input_message_count=len(input_messages),
         )
 
-        is_open = await adapter._claim_seed(session_id)
+        is_open = await adapter._claim_seed(session_id, owner)
         if is_open:
             formatted = adapter._format_context(
-                await adapter.get_context(session_id, owner_id=owner)
+                await adapter.get_context(
+                    session_id, owner_id=owner, auth=auth,
+                )
             )
             if formatted:
                 context.extend_instructions(self.source_id, formatted)
-        await adapter._maybe_inject_context_pack_list(is_open=is_open)
-        allowed_pack_ids = set(adapter._allowed_pack_ids)
+        catalog = await adapter._maybe_inject_context_pack_list(conn, is_open=is_open)
+        allowed_pack_ids = set(catalog.pack_ids)
         # The instruction explains the catalog; with no packs it is only cost.
         if allowed_pack_ids:
-            instruction = await adapter.get_context_pack_instruction(session_id)
+            instruction = await adapter._instruction(session_id, conn)
             if not adapter._context_pack_prompt.present_in(
                 adapter._agent_instructions_text(agent), instruction,
             ):
                 context.extend_instructions(self.source_id, instruction)
-        if adapter._allowed_context_pack_list:
-            context.extend_instructions(self.source_id, adapter._allowed_context_pack_list)
+        if catalog.block:
+            context.extend_instructions(self.source_id, catalog.block)
 
         context.extend_tools(
             self.source_id,
-            adapter.default_tools(session_id, owner, valid_pack_ids=sorted(allowed_pack_ids)),
+            adapter.default_tools(
+                session_id, owner, valid_pack_ids=sorted(allowed_pack_ids),
+                auth=auth,
+            ),
         )
         context.extend_middleware(self.source_id, [chat_mw, func_mw])
 
@@ -138,7 +200,7 @@ class FoundryContextProvider(ContextProvider):
                     message, session_id, interaction_id, history_len + offset,
                 )
             )
-        adapter._captures[session_id] = {
+        capture.update({
             "transformer": transformer,
             "chat_mw": chat_mw,
             "func_mw": func_mw,
@@ -146,10 +208,11 @@ class FoundryContextProvider(ContextProvider):
             "interaction_id": interaction_id,
             "session_id": session_id,
             "owner": owner,
+            "conn": conn,
             "history_len": history_len,
             "input_message_count": len(input_messages),
             "skip_after_run_ingest": False,
-        }
+        })
 
     async def after_run(self, *, agent: Any, session: Any, context: Any, state: dict[str, Any]) -> None:
         adapter = self._adapter
@@ -157,18 +220,12 @@ class FoundryContextProvider(ContextProvider):
         capture = adapter._captures.get(session_id)
         if capture is None or capture.get("skip_after_run_ingest"):
             return
-        owner = (
-            capture.get("owner")
-            or state.get("owner")
-            or self._owner_id
-            or adapter._owner_id
-        )
         records = collect_turn_records(capture, context)
-        if not records:
-            return
-        manager = await adapter._manager(session_id, owner)
-        await manager.ingest(records)
-        await manager.flush()
+        if session_id in adapter._streaming:
+            # FoundryAdapter.stream still reads the capture; it ends the turn.
+            await adapter._deliver_turn(capture, records)
+        else:
+            await adapter._end_turn(session_id, records)
 
 def _update_session_state(state: dict[str, Any], **values: Any) -> None:
     for key in _CAPTURE_KEYS:

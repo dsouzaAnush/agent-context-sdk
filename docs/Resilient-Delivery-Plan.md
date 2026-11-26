@@ -5,6 +5,8 @@
 > **Branch:** `feature/resilient-delivery`  
 > **Depends on:** Design.md §2 (Core SDK)
 
+> **Note (per-call auth).** Examples here use the core `IngestionClient` / `RetrievalClient` / `SessionManager` layer, which still takes `base_url` / `api_key` / `owner_id`. Framework adapters build these internally and take no credentials: every Beacon call passes `auth=`, and the owner comes from that auth. See [ADVANCED.md §2](ADVANCED.md#per-call-auth-the-rules) and [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md).
+
 ---
 
 ## 1. Motivation
@@ -169,7 +171,8 @@ class AsyncSessionManager:
 | **Test scripts** | `SessionManager` | Blocking is fine for tests. Simple to assert results immediately. |
 
 ```python
-# ALL adapters (production) — same pattern:
+# ALL adapters (production) — same pattern, built internally per
+# (session_id, owner, connection); the owner comes from the call's auth=:
 manager = AsyncSessionManager(
     async_client,
     agent_id="...",

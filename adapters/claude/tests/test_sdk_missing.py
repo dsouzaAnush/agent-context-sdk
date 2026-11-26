@@ -21,7 +21,6 @@ modules stub ``claude_agent_sdk``.
 from __future__ import annotations
 
 import warnings
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -32,12 +31,6 @@ from agentic_context_claude.adapter import (
     _require_sdk,
 )
 
-CREDS = {
-    "private_key": "-----BEGIN PRIVATE KEY-----\nMIIfake\n-----END PRIVATE KEY-----",
-    "consumer_key": "3MVG.test",
-    "subject": "user@org.com",
-    "login_url": "login.salesforce.com",
-}
 
 
 def _block_import(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -70,14 +63,8 @@ def test_require_sdk_is_noop_when_sdk_present() -> None:
 
 
 def _construct_with_mocked_transport() -> None:
-    """Build a ClaudeAdapter with auth + clients mocked (no network, no real SDK)."""
-    with patch("agentic_context_claude.adapter.AsyncIngestionClient"), \
-         patch("agentic_context_claude.adapter.AsyncRetrievalClient"), \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = ("test-token", "https://beacon.test")
-        MockAuth.return_value = auth_inst
-        adapter_mod.ClaudeAdapter(agent_id="a", owner_id="u", **CREDS)
+    """Build a ClaudeAdapter (it holds no credentials and opens nothing)."""
+    adapter_mod.ClaudeAdapter(agent_id="a")
 
 
 def test_constructor_warns_when_sdk_missing(monkeypatch: pytest.MonkeyPatch) -> None:

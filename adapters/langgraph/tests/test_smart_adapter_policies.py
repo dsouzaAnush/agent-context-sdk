@@ -35,7 +35,8 @@ from agentic_context_langgraph import (
 )
 from agentic_context_langgraph.policies import resolve_policy
 
-from .conftest import BASE_URL, CONTEXT_URL, mock_beacon_endpoints, _build_graph
+from ._auth import AUTH
+from .conftest import CONTEXT_URL, mock_beacon_endpoints, _build_graph
 
 
 # Module-scope TypedDict so Python 3.14 forward-ref evaluation finds
@@ -197,6 +198,9 @@ def test_context_policy_protocol_runtime_check() -> None:
 # ─── _SHARED_POLICY_STATE LRU bound ──────────────────────────────────
 
 
+OWNER = "lru-owner"
+
+
 def test_shared_policy_state_is_bounded_and_lru() -> None:
     """The process-wide policy-state map must cap entries and evict LRU.
 
@@ -204,13 +208,10 @@ def test_shared_policy_state_is_bounded_and_lru() -> None:
     cap the shared map would grow without bound. We verify the cap holds
     and that the most recently touched keys survive.
     """
-    # Use a fresh adapter so we control the owner_id namespace.
+    # The owner is passed explicitly (as stream() does from the call's auth).
     adapter = LangGraphAdapter(
         graph=_build_graph(),
         agent_id="bot",
-        owner_id="lru-test-owner",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
     )
 
@@ -225,13 +226,13 @@ def test_shared_policy_state_is_bounded_and_lru() -> None:
         cls._MAX_SHARED_POLICY_STATE = 8
         # Insert 20 unique session_ids — way over the cap.
         for i in range(20):
-            adapter._policy_state_for(f"ses-{i}")
+            adapter._policy_state_for(f"ses-{i}", OWNER)
         assert len(cls._SHARED_POLICY_STATE) <= cls._MAX_SHARED_POLICY_STATE
         # The most recent 8 inserts must survive; the oldest must be gone.
         for i in range(12, 20):
-            assert ("lru-test-owner", "bot", f"ses-{i}") in cls._SHARED_POLICY_STATE
+            assert (OWNER, "bot", f"ses-{i}", "") in cls._SHARED_POLICY_STATE
         for i in range(0, 12):
-            assert ("lru-test-owner", "bot", f"ses-{i}") not in cls._SHARED_POLICY_STATE
+            assert (OWNER, "bot", f"ses-{i}", "") not in cls._SHARED_POLICY_STATE
     finally:
         cls._MAX_SHARED_POLICY_STATE = original_cap
         cls._SHARED_POLICY_STATE.clear()
@@ -242,9 +243,6 @@ def test_shared_policy_state_bumps_lru_on_access() -> None:
     adapter = LangGraphAdapter(
         graph=_build_graph(),
         agent_id="bot",
-        owner_id="lru-bump-owner",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
     )
     cls = type(adapter)
@@ -253,11 +251,11 @@ def test_shared_policy_state_bumps_lru_on_access() -> None:
     try:
         cls._MAX_SHARED_POLICY_STATE = 4
         for i in range(4):
-            adapter._policy_state_for(f"ses-{i}")
+            adapter._policy_state_for(f"ses-{i}", OWNER)
         # Re-touch ses-0 so it becomes the most recent. Then push one more
         # entry; ses-1 should be evicted (oldest), not ses-0.
-        adapter._policy_state_for("ses-0")
-        adapter._policy_state_for("ses-99")
+        adapter._policy_state_for("ses-0", OWNER)
+        adapter._policy_state_for("ses-99", OWNER)
         keys = {k[2] for k in cls._SHARED_POLICY_STATE}
         assert "ses-0" in keys
         assert "ses-1" not in keys
@@ -287,9 +285,6 @@ def test_policy_state_write_survives_lru_eviction_during_await() -> None:
     adapter = LangGraphAdapter(
         graph=_build_graph(),
         agent_id="bot",
-        owner_id="race-test-owner",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
     )
     cls = type(adapter)
@@ -301,14 +296,14 @@ def test_policy_state_write_survives_lru_eviction_during_await() -> None:
         cls._MAX_SHARED_POLICY_STATE = 1024
 
         # 1. Seed ses-1.
-        original_dict = adapter._policy_state_for("ses-1")
-        key = ("race-test-owner", "bot", "ses-1")
+        original_dict = adapter._policy_state_for("ses-1", OWNER)
+        key = (OWNER, "bot", "ses-1", "")
         assert cls._SHARED_POLICY_STATE.get(key) is original_dict
 
         # 2. Push 1024 *other* unique session_ids. After we touch the
         #    1025th distinct key total, ses-1 (the LRU) gets evicted.
         for i in range(1024):
-            adapter._policy_state_for(f"flush-{i}")
+            adapter._policy_state_for(f"flush-{i}", OWNER)
 
         # 3. ses-1 must now be evicted. The reference we captured at
         #    step 1 is orphaned — mutating it has no observable effect.
@@ -322,12 +317,13 @@ def test_policy_state_write_survives_lru_eviction_during_await() -> None:
         adapter._policy_state_write(
             "ses-1",
             {"last_fetched_at": sentinel_ts, "last_payload": {"k": "v"}},
+            OWNER,
         )
 
         # 5. The write must be visible on the next read. If the write
         #    landed in the orphaned dict (the bug), this read would seed
         #    a fresh entry with last_fetched_at=None.
-        current = adapter._policy_state_for("ses-1")
+        current = adapter._policy_state_for("ses-1", OWNER)
         assert current is not original_dict
         assert current["last_fetched_at"] == sentinel_ts
         assert current["last_payload"] == {"k": "v"}
@@ -346,9 +342,6 @@ def test_commit_policy_turn_survives_lru_eviction() -> None:
     adapter = LangGraphAdapter(
         graph=_build_graph(),
         agent_id="bot",
-        owner_id="commit-race-owner",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
     )
     cls = type(adapter)
@@ -356,14 +349,14 @@ def test_commit_policy_turn_survives_lru_eviction() -> None:
     cls._SHARED_POLICY_STATE.clear()
     try:
         cls._MAX_SHARED_POLICY_STATE = 8
-        adapter._policy_state_for("ses-c")
-        key = ("commit-race-owner", "bot", "ses-c")
+        adapter._policy_state_for("ses-c", OWNER)
+        key = (OWNER, "bot", "ses-c", "")
         # Flood the LRU so ses-c is evicted.
         for i in range(20):
-            adapter._policy_state_for(f"other-{i}")
+            adapter._policy_state_for(f"other-{i}", OWNER)
         assert cls._SHARED_POLICY_STATE.get(key) is None
 
-        adapter._commit_policy_turn("ses-c", "hello world")
+        adapter._commit_policy_turn("ses-c", "hello world", OWNER)
 
         current = cls._SHARED_POLICY_STATE.get(key)
         assert current is not None
@@ -408,16 +401,13 @@ async def test_every_turn_policy_drives_two_gets_with_stable_id(respx_mock):
     adapter = LangGraphAdapter(
         graph=graph,
         agent_id="bot",
-        owner_id="user-1",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
         context_mode="per-turn",  # seed context every turn
     )
     async with adapter:
-        async for _ in adapter.stream("first", "ses-1"):
+        async for _ in adapter.stream("first", "ses-1", auth=AUTH):
             pass
-        async for _ in adapter.stream("second", "ses-1"):
+        async for _ in adapter.stream("second", "ses-1", auth=AUTH):
             pass
 
     assert get_route.call_count == 2

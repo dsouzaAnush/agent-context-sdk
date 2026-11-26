@@ -25,7 +25,9 @@ from agentic_context import CONTEXT_PACK_INSTRUCTION
 from agentic_context_openai import CONTEXT_PACK_INSTRUCTION as OPENAI_INSTRUCTION
 from agentic_context_openai import OpenAIAdapter
 
-from .test_adapter import CREDS, mock_async_clients, mock_sync_clients  # noqa: F401
+from ._auth import ctx_auth
+
+AUTH = ctx_auth("user@test.com")
 
 pytest.register_assert_rewrite("context_pack_contract")
 from context_pack_contract import PACK, ContextPackToolContract  # noqa: E402
@@ -53,13 +55,9 @@ async def _invoke(tool, **kwargs) -> dict:
 def _adapter_with_session(mock_async_clients, pack_return=PACK):
     """Build an adapter with one open session so the pack tool can resolve ids."""
     adapter = OpenAIAdapter(
-        agent_id="test-agent", owner_id="user@test.com",
-        owner_type="individual", **CREDS,
+        agent_id="test-agent",
+        owner_type="individual",
     )
-    # Create a live manager for session "conv-1" so _last_session_id resolves.
-    manager = adapter._get_or_create_manager("conv-1")
-    # MagicMock-returned manager — anchor _owner_id so getattr resolves the str.
-    manager._owner_id = "user@test.com"
     mock_async_clients["retrieval"].get_context_pack = AsyncMock(return_value=pack_return)
     return adapter
 
@@ -77,15 +75,21 @@ class _Harness:
     def set_pack_response(self, return_value=None, *, raises=None) -> None:
         self.retrieval.get_context_pack = AsyncMock(return_value=return_value, side_effect=raises)
 
+    def pack_versions(self) -> dict[str, int]:
+        return self.adapter._catalog.versions
+
+    def catalog_block(self) -> str:
+        return self.adapter._catalog.block
+
     def make_tool(self, pack_ids):
-        return self.adapter.make_get_context_pack_tool(pack_ids, session_id=self.conversation_id)
+        return self.adapter.make_get_context_pack_tool(pack_ids, session_id=self.conversation_id, auth=AUTH)
 
     async def invoke(self, tool, **args) -> dict:
         return await _invoke(tool, params="", **args)
 
     async def load_catalog(self, packs) -> None:
         self.retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": packs})
-        provider = self.adapter.instructions_provider("BASE", self.conversation_id)
+        provider = self.adapter.instructions_provider("BASE", self.conversation_id, auth=AUTH)
         await provider(run_context=None, agent=None)
 
 
@@ -101,8 +105,8 @@ class TestContextPackContract(ContextPackToolContract):
 # ─── OpenAI-specific ──────────────────────────────────────────────────
 
 def test_returns_function_tool(mock_async_clients) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
-    tool = adapter.make_get_context_pack_tool(["PlanRules"])
+    adapter = OpenAIAdapter(agent_id="a")
+    tool = adapter.make_get_context_pack_tool(["PlanRules"], auth=AUTH)
 
     assert tool.__class__.__name__ == "FunctionTool"
     assert tool.name == "get_context_pack"
@@ -110,9 +114,8 @@ def test_returns_function_tool(mock_async_clients) -> None:
 
 @pytest.mark.asyncio
 async def test_sync_mode_degrades_to_not_ready(mock_sync_clients) -> None:
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", use_async=False, **CREDS)
-    adapter._get_or_create_manager("conv-1")
-    tool = adapter.make_get_context_pack_tool(["PlanRules"])
+    adapter = OpenAIAdapter(agent_id="a", use_async=False)
+    tool = adapter.make_get_context_pack_tool(["PlanRules"], auth=AUTH)
 
     result = await _invoke(tool, context_pack_id="PlanRules", params="")
 
@@ -126,6 +129,7 @@ async def test_param_defaults_merge(mock_async_clients) -> None:
     tool = adapter.make_get_context_pack_tool(
         ["PlanRules"], session_id="conv-1",
         param_defaults={"policy_type": "MEDICAL"},
+        auth=AUTH,
     )
 
     await _invoke(tool, context_pack_id="PlanRules",
@@ -148,9 +152,9 @@ async def test_param_defaults_merge(mock_async_clients) -> None:
 )
 def test_default_tools_returns_both(mock_async_clients, kwargs) -> None:
     """Default (no valid_pack_ids) still returns both tools — the pack tool
-    is just not useful until the server catalog populates ``_allowed_pack_ids``."""
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
-    tools = adapter.default_tools(**kwargs)
+    is just not useful until the server catalog populates the catalog."""
+    adapter = OpenAIAdapter(agent_id="a")
+    tools = adapter.default_tools(**kwargs, auth=AUTH)
 
     assert len(tools) == 2
     assert {t.name for t in tools} == {"recall_customer_context", "get_context_pack"}
@@ -158,30 +162,67 @@ def test_default_tools_returns_both(mock_async_clients, kwargs) -> None:
 
 # ─── Eager-seed regression ────────────────────────────────────────────
 
-def test_eager_seed_populates_allowed_pack_ids(mock_async_clients) -> None:
-    """Load-bearing for the whole pack-tool test cluster: constructing the
-    pack tool with pinned ids must publish them to ``_allowed_pack_ids``
-    immediately, so a tools-only integrator (no ``instructions_provider``
-    wired) still has a working pack tool. The ``TestContextPackContract``
-    tests depend on this behavior — without the eager seed, they would get
-    ``invalid_pack`` for every id."""
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
-    adapter.make_get_context_pack_tool(["PlanRules", "Claims"])
+@pytest.mark.asyncio
+async def test_pinned_ids_work_without_a_provider(mock_async_clients) -> None:
+    """Load-bearing for the whole pack-tool test cluster: with pinned ids and
+    no ``instructions_provider`` wired, the catalog is the pinned
+    set, so a tools-only integrator still has a working pack tool."""
+    adapter = _adapter_with_session(mock_async_clients)
+    for owner in ("user@test.com", "other@test.com"):
+        tool = adapter.make_get_context_pack_tool(
+            ["PlanRules", "Claims"], session_id=f"conv-{owner}",
+            auth=ctx_auth(owner),
+        )
+        for pack in ("PlanRules", "Claims"):
+            result = await _invoke(tool, context_pack_id=pack, params="")
+            assert result["status"] == "ok"
+        assert (await _invoke(tool, context_pack_id="Nope", params=""))[
+            "status"] == "invalid_pack"
 
-    assert adapter._allowed_pack_ids == {"PlanRules", "Claims"}
+
+@pytest.mark.asyncio
+async def test_catalog_is_per_agent(mock_async_clients) -> None:
+    """The catalog is per agent: one user's fetch serves every user, a later
+    failed or empty fetch keeps it, and release() doesn't drop it."""
+    adapter = _adapter_with_session(mock_async_clients)
+    alice, bob = ctx_auth("alice"), ctx_auth("bob")
+    retrieval = mock_async_clients["retrieval"]
+    b_tool = adapter.make_get_context_pack_tool(
+        ["PlanRules"], session_id="conv-b", auth=bob,
+    )
+    retrieval.get_context_pack_list = AsyncMock(
+        return_value={"contextPacks": [{"contextPackId": "Shared", "version": 4}]},
+    )
+    a_text = await adapter.instructions_provider("B", "conv-a", auth=alice)(None, None)
+    assert "Shared" in a_text
+    await adapter.release(alice)
+
+    retrieval.get_context_pack_list = AsyncMock(return_value=None)
+    b_text = await adapter.instructions_provider("B", "conv-b", auth=bob)(None, None)
+    assert "Shared" in b_text
+    assert (await _invoke(b_tool, context_pack_id="Shared", params=""))[
+        "status"] == "ok"
+    _, kwargs = retrieval.get_context_pack.call_args
+    assert kwargs["context_pack_version"] == 4
+
+    retrieval.get_context_pack_list = AsyncMock(side_effect=RuntimeError("down"))
+    c_text = await adapter.instructions_provider(
+        "B", "conv-c", auth=ctx_auth("carol"),
+    )(None, None)
+    assert "Shared" in c_text
 
 
 def test_second_pack_tool_with_different_pinned_raises(mock_async_clients) -> None:
     """One adapter supports one pinned set only — a second call with a
-    different list would race on the shared ``_allowed_pack_ids`` state."""
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
-    adapter.make_get_context_pack_tool(["PlanRules"])
+    different list would change the pinned set under the first tool."""
+    adapter = OpenAIAdapter(agent_id="a")
+    adapter.make_get_context_pack_tool(["PlanRules"], auth=AUTH)
 
     # Same list is fine (idempotent).
-    adapter.make_get_context_pack_tool(["PlanRules"])
+    adapter.make_get_context_pack_tool(["PlanRules"], auth=AUTH)
     # Different list raises.
     with pytest.raises(RuntimeError, match="already called"):
-        adapter.make_get_context_pack_tool(["Claims"])
+        adapter.make_get_context_pack_tool(["Claims"], auth=AUTH)
 
 
 # ─── Server-side context_pack_instruction (pinned per session + fallback) ──
@@ -192,13 +233,13 @@ async def test_get_context_pack_instruction_pins_server_text_per_session(
 ) -> None:
     from unittest.mock import AsyncMock
 
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     retrieval = mock_async_clients["retrieval"]
     retrieval.get_system_prompt = AsyncMock(side_effect=["SERVER V1", "SERVER V2"])
 
-    assert await adapter.get_context_pack_instruction("conv-1") == "SERVER V1"
-    assert await adapter.get_context_pack_instruction("conv-1") == "SERVER V1"
-    assert await adapter.get_context_pack_instruction("conv-2") == "SERVER V2"
+    assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == "SERVER V1"
+    assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == "SERVER V1"
+    assert await adapter.get_context_pack_instruction("conv-2", auth=AUTH) == "SERVER V2"
     assert retrieval.get_system_prompt.await_count == 2
     retrieval.get_system_prompt.assert_awaited_with("context_pack_instruction")
 
@@ -209,10 +250,10 @@ async def test_get_context_pack_instruction_404_falls_back_to_bundled(
 ) -> None:
     from unittest.mock import AsyncMock
 
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     mock_async_clients["retrieval"].get_system_prompt = AsyncMock(return_value=None)
 
-    assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
+    assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
 
 
 @pytest.mark.asyncio
@@ -221,16 +262,16 @@ async def test_get_context_pack_instruction_error_pins_fallback_for_session(
 ) -> None:
     from unittest.mock import AsyncMock
 
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
+    adapter = OpenAIAdapter(agent_id="a")
     retrieval = mock_async_clients["retrieval"]
     retrieval.get_system_prompt = AsyncMock(
         side_effect=[RuntimeError("boom"), "SERVER PROMPT"],
     )
 
-    assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
-    assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
+    assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
+    assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
     # Within the failure cooldown a new session also skips the fetch.
-    assert await adapter.get_context_pack_instruction("conv-2") == CONTEXT_PACK_INSTRUCTION
+    assert await adapter.get_context_pack_instruction("conv-2", auth=AUTH) == CONTEXT_PACK_INSTRUCTION
     assert retrieval.get_system_prompt.await_count == 1
 
 
@@ -240,10 +281,10 @@ async def test_get_context_pack_instruction_sync_client_runs_off_loop(
 ) -> None:
     from unittest.mock import MagicMock
 
-    adapter = OpenAIAdapter(agent_id="a", owner_id="u", use_async=False, **CREDS)
+    adapter = OpenAIAdapter(agent_id="a", use_async=False)
     retrieval = mock_sync_clients["retrieval"]
     retrieval.get_system_prompt = MagicMock(return_value="SERVER PROMPT")
 
-    assert await adapter.get_context_pack_instruction("conv-1") == "SERVER PROMPT"
-    assert await adapter.get_context_pack_instruction("conv-1") == "SERVER PROMPT"
+    assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == "SERVER PROMPT"
+    assert await adapter.get_context_pack_instruction("conv-1", auth=AUTH) == "SERVER PROMPT"
     retrieval.get_system_prompt.assert_called_once_with("context_pack_instruction")

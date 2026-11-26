@@ -175,3 +175,77 @@ class TestFullTranscript:
         tool_result = next(r for r in records if r.event_type == "tool_result")
         assert tool_call.variable["Name"] == "lookup_order"
         assert tool_result.variable["Name"] == "lookup_order"
+
+
+class TestTextWithToolCall:
+    """Text the model sends with a tool call is the agent thinking before it
+    acts: an agent_reasoning Trace. Only the final reply is an agent_response."""
+
+    def _msg(self, uuid: str, msg_id: str, blocks: list) -> dict:
+        e = _entry("assistant", uuid, blocks)
+        e["message"]["id"] = msg_id
+        return e
+
+    def test_text_and_tool_use_in_one_entry(self, transformer: RecordTransformer) -> None:
+        entries = [_entry("assistant", "ast-1", [
+            {"type": "text", "text": "Let me look that up."}, _TOOL_USE,
+        ])]
+        records = transformer.transform(entries, "ses-1")
+        assert [r.event_type for r in records] == ["agent_reasoning", "tool_call"]
+        reasoning = records[0]
+        assert (reasoning.category, reasoning.content) == ("Trace", None)
+        assert reasoning.variable == {"OutputValueText": "Let me look that up."}
+
+    def test_text_and_tool_use_split_across_entries_of_one_message(
+        self, transformer: RecordTransformer,
+    ) -> None:
+        """Claude Code writes each block as its own entry, sharing message.id."""
+        entries = [
+            self._msg("ast-1", "msg_A", [{"type": "text", "text": "Let me look that up."}]),
+            self._msg("ast-2", "msg_A", [_TOOL_USE]),
+            _entry("user", "usr-2", [{"type": "tool_result", "tool_use_id": "toolu_001",
+                                      "content": "ok"}]),
+            self._msg("ast-3", "msg_B", [{"type": "text", "text": "Delivered."}]),
+        ]
+        records = transformer.transform(entries, "ses-1")
+        assert [r.event_type for r in records] == [
+            "agent_reasoning", "tool_call", "tool_result", "agent_response",
+        ]
+        assert records[0].variable == {"OutputValueText": "Let me look that up."}
+        assert records[-1].content == "Delivered."
+
+    def test_text_without_tool_use_is_a_reply(self, transformer: RecordTransformer) -> None:
+        entries = [self._msg("ast-1", "msg_A", [{"type": "text", "text": "Hi!"}])]
+        records = transformer.transform(entries, "ses-1")
+        assert [(r.event_type, r.content) for r in records] == [("agent_response", "Hi!")]
+
+    def test_thinking_text_and_tool_use_split_across_three_entries(
+        self, transformer: RecordTransformer,
+    ) -> None:
+        entries = [
+            self._msg("ast-1", "msg_A", [{"type": "thinking", "thinking": "need a lookup"}]),
+            self._msg("ast-2", "msg_A", [{"type": "text", "text": "Checking."}]),
+            self._msg("ast-3", "msg_A", [_TOOL_USE]),
+        ]
+        records = transformer.transform(entries, "ses-1")
+        assert [r.event_type for r in records] == [
+            "agent_reasoning", "agent_reasoning", "tool_call",
+        ]
+        assert [r.variable["OutputValueText"] for r in records[:2]] == [
+            "need a lookup", "Checking.",
+        ]
+
+    def test_split_entries_without_message_id(self, transformer: RecordTransformer) -> None:
+        """No message.id: text followed by an id-less tool_use entry, before
+        anything else, is reasoning; text not followed by one is a reply."""
+        entries = [
+            _entry("assistant", "ast-1", [{"type": "text", "text": "Checking."}]),
+            _entry("assistant", "ast-2", [_TOOL_USE]),
+            _entry("user", "usr-2", [{"type": "tool_result", "tool_use_id": "toolu_001",
+                                      "content": "ok"}]),
+            _entry("assistant", "ast-3", [{"type": "text", "text": "Delivered."}]),
+        ]
+        records = transformer.transform(entries, "ses-1")
+        assert [r.event_type for r in records] == [
+            "agent_reasoning", "tool_call", "tool_result", "agent_response",
+        ]

@@ -42,8 +42,11 @@ auth = UserContextAuth.login(
 )
 ```
 
-For a backend service account, use `ContextAuth` (JWT bearer) instead — see
-the [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md#credentials).
+For a backend acting for your customers, build one `ContextAuth` (JWT bearer)
+per end user with `aid=` and `xid=` (the owner is `xid`) and pass it the same
+way — see the [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md#credentials).
+Adapters take no credentials; every call gets `auth=`, and you
+`await adapter.release(auth)` when that user is done.
 
 **2. Wrap your agent** with its adapter. For example, the Claude Agent SDK:
 
@@ -51,9 +54,11 @@ the [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/
 from claude_agent_sdk import ClaudeAgentOptions, query
 from agentic_context import ClaudeAdapter
 
-adapter = ClaudeAdapter(agent_id="your_agent_id", owner_id=auth.user_id, auth=auth)
+adapter = ClaudeAdapter(agent_id="your_agent_id")  # one adapter, shared by every user
 
-options = adapter.apply_to(ClaudeAgentOptions(model="<claude-model>"), session_id="ses-123")
+options = adapter.apply_to(
+    ClaudeAgentOptions(model="<claude-model>"), session_id="ses-123", auth=auth,
+)
 async for message in query(prompt="Hi, I need help with my order", options=options):
     ...
 ```
@@ -84,7 +89,7 @@ tools (`ace_get_context`, `ace_get_context_pack`) via `tool_specs()` /
 |---|---|
 | [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md) | Credentials and per-framework wiring for all five adapters |
 | [Developer guide](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/DEVELOPER_GUIDE.md) | Full per-adapter guide: prerequisites, constructors, troubleshooting |
-| [Advanced](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/ADVANCED.md) | Backend-hosted login, token storage, service accounts, static tokens |
+| [Advanced](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/ADVANCED.md) | Backend-hosted login, token storage, service accounts, per-call auth rules |
 | [AgentContextClient](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/AGENT_CONTEXT_CLIENT.md) | Adapter-free client for custom agent loops (preview) |
 | [Examples](https://github.com/salesforce-misc/agent-context-sdk/tree/main/examples) | Runnable demos |
 | [Changelog](https://github.com/salesforce-misc/agent-context-sdk/blob/main/CHANGELOG.md) | Release notes |

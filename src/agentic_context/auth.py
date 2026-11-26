@@ -26,6 +26,8 @@ Usage (production)::
         consumer_key="3MVG9...",
         subject="user@example.com",
         login_url="login.salesforce.com",
+        aid="my_agent",          # registered agent id
+        xid=end_user_id,         # the end user this token acts for
     )
 
     # Sync
@@ -42,7 +44,8 @@ Usage (demo / api-key)::
 
     # secret_server_url must be supplied explicitly or via
     # AGENTIC_CONTEXT_SECRET_SERVER_URL — no host is baked into the SDK.
-    auth = ApiKeyAuth(api_key, secret_server_url="https://secrets.example.com")
+    auth = ApiKeyAuth(api_key, aid="my_agent", xid=end_user_id,
+                      secret_server_url="https://secrets.example.com")
     token, base_url = auth.get_token()   # downloads the bundle, then exchanges
 """
 from __future__ import annotations
@@ -56,6 +59,7 @@ import os
 import re
 import secrets
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -234,11 +238,19 @@ class ContextAuth:
             or ``"acme.my.salesforce.com"``. Do not include scheme.
         token_ttl: Requested JWT lifetime in seconds (default 3600 / 1 hr).
             Salesforce caps this at the org's session timeout setting.
-        aid: Registered agent id for the a360 exchange (a360 rejects an unknown
-            aid with ``access_denied`` — see :func:`_a360_body`).
-        xid: Participant / owner external id for the a360 exchange. One
-            instance caches one token, so set it only for a single-owner
-            deployment; multi-user services need one instance per owner.
+        aid: Registered agent id sent on the CDP exchange (leg 2). Required:
+            a360 rejects an unknown aid with ``access_denied``.
+        xid: External id of the end user this token acts for, sent on the
+            CDP exchange. Required: it selects the data governance applied to
+            that user. Pass the instance per call as an adapter's ``auth=``;
+            the call's owner is ``xid`` (an ``owner_id=`` passed alongside is
+            ignored).
+
+    One instance holds one user's token. Build one per end user (or reuse it
+    across that user's conversations) and call the adapter's
+    ``release(auth)`` when the user is done. Instances built with the same
+    connected-app credentials share leg 1 (the JWT login) and its refresh, so
+    many users don't multiply logins; leg 2 runs per instance.
     """
 
     default_owner_type: ClassVar[str] = "individual"
@@ -250,19 +262,16 @@ class ContextAuth:
         consumer_key: str,
         subject: str,
         login_url: str,
+        aid: str,
+        xid: str,
         token_ttl: int = 3600,
-        aid: str | None = None,
-        xid: str | None = None,
     ) -> None:
-        # The a360 CDP exchange (leg 2) optionally takes two extra params the
-        # SDK previously never sent: `aid` (agent id) and `xid` (participant/owner
-        # external id). Governance / conversation-participant access is scoped by
-        # this pair, and a360 REJECTS an UNKNOWN aid with `access_denied`. When
-        # both are None (the default) behaviour is identical to before, so this
-        # change is backwards-compatible. `aid` is safe to bake in here (one
-        # fixed value per agent service); `xid` is per-owner — a single ContextAuth
-        # caches ONE token, so only set `xid` for a single-owner deployment.
-        # Multi-user services must use per-owner auth instances instead.
+        # Governance and conversation-participant access are scoped by the
+        # (aid, xid) pair on leg 2, so a token without both isn't usable.
+        if not aid:
+            raise ValueError("ContextAuth requires aid= (the registered agent id).")
+        if not xid:
+            raise ValueError("ContextAuth requires xid= (the end user's external id).")
         self._aid = aid
         self._xid = xid
         self._private_key = private_key
@@ -284,6 +293,16 @@ class ContextAuth:
 
         # Clients to keep in sync when the token refreshes (any object with api_key attr)
         self._attached: list[Any] = []
+
+    @property
+    def aid(self) -> str:
+        """The agent id sent on the token exchange."""
+        return self._aid
+
+    @property
+    def xid(self) -> str:
+        """The end user's external id; the owner of calls made with this auth."""
+        return self._xid
 
     # Read-only views onto the snapshot tuple. Keep the old attribute names
     # available so external inspection (adapters, tests, ops) doesn't break.
@@ -463,13 +482,18 @@ class ContextAuth:
             if client not in self._attached:
                 self._attached.append(client)
 
+    def detach(self, client: Any) -> None:
+        """Stop syncing ``client``'s ``api_key``. Unknown clients are ignored."""
+        with self._lock:
+            self._attached = [c for c in self._attached if c is not client]
+
     # ── Internal ─────────────────────────────────────────────────────────────
 
     def _fetch_sync(self) -> None:
         with httpx.Client(timeout=30) as client:
             for attempt in range(_retry._MAX_RETRIES + 1):
                 try:
-                    token, base_url, expiry, core_token, core_instance_url = _exchange(
+                    token, base_url, expiry, core_token, core_instance_url = _shared_exchange(
                         client, self._login_url, self._consumer_key,
                         self._subject, self._private_key, self._token_ttl,
                         aid=self._aid, xid=self._xid,
@@ -496,7 +520,7 @@ class ContextAuth:
         async with httpx.AsyncClient(timeout=30) as client:
             for attempt in range(_retry._MAX_RETRIES + 1):
                 try:
-                    token, base_url, expiry, core_token, core_instance_url = await _exchange_async(
+                    token, base_url, expiry, core_token, core_instance_url = await _shared_exchange_async(
                         client, self._login_url, self._consumer_key,
                         self._subject, self._private_key, self._token_ttl,
                         aid=self._aid, xid=self._xid,
@@ -565,7 +589,17 @@ class ApiKeyAuth:
         secret_server_url: Secret-server base URL. Falls back to the
             ``AGENTIC_CONTEXT_SECRET_SERVER_URL`` env var. Required (no default);
             must be ``https://``.
+        aid: Registered agent id, forwarded to the inner :class:`ContextAuth`.
+            Required.
+        xid: End user's external id, forwarded to the inner
+            :class:`ContextAuth`. Required; it is the owner of calls made
+            with this auth.
         token_ttl: Forwarded to the inner :class:`ContextAuth`.
+
+    Like :class:`ContextAuth`, one instance is one end user: pass it per call
+    as an adapter's ``auth=`` and ``release(auth)`` it when the user is done.
+    Instances with the same ``api_key`` share the secret-server fetch (cached
+    for 15 minutes) and, through the inner ``ContextAuth``, leg 1.
     """
 
     default_owner_type: ClassVar[str] = "individual"
@@ -574,12 +608,20 @@ class ApiKeyAuth:
         self,
         api_key: str,
         *,
+        aid: str,
+        xid: str,
         secret_server_url: str | None = None,
         token_ttl: int = 3600,
     ) -> None:
         if not api_key:
             raise ValueError("ApiKeyAuth requires a non-empty api_key.")
+        if not aid:
+            raise ValueError("ApiKeyAuth requires aid= (the registered agent id).")
+        if not xid:
+            raise ValueError("ApiKeyAuth requires xid= (the end user's external id).")
         self._api_key = api_key
+        self._aid = aid
+        self._xid = xid
         # No hardcoded default host — resolve from the arg, then the env var,
         # else leave empty and fail closed on first fetch (see
         # _require_https_secret_url).
@@ -603,12 +645,23 @@ class ApiKeyAuth:
     # ── Public API (mirrors ContextAuth) ────────────────────────────────────────
 
     @property
+    def aid(self) -> str:
+        """The agent id sent on the token exchange."""
+        return self._aid
+
+    @property
+    def xid(self) -> str:
+        """The end user's external id; the owner of calls made with this auth."""
+        return self._xid
+
+    @property
     def agent_id(self) -> str:
         """The ``agentId`` from the secret bundle, or ``""`` if none / unresolved.
 
-        Adapters may use this as a default ``agent_id`` when the caller didn't
-        pass one. It is only populated after the first token fetch resolves the
-        bundle, so read it lazily (after a ``get_token``), not at construction.
+        Informational only: the agent id sent on the token exchange is
+        :attr:`aid`, and the SDK never compares either to an adapter's
+        ``agent_id`` (the backend enforces that). Populated after the first
+        token fetch resolves the bundle.
         """
         return self._agent_id
 
@@ -661,16 +714,19 @@ class ApiKeyAuth:
             elif client not in self._pending_attached:
                 self._pending_attached.append(client)
 
+    def detach(self, client: Any) -> None:
+        """Stop syncing ``client``'s ``api_key``. Unknown clients are ignored."""
+        with self._lock:
+            if self._inner is not None:
+                self._inner.detach(client)
+            self._pending_attached = [c for c in self._pending_attached if c is not client]
+
     # ── Internal ───────────────────────────────────────────────────────────────
 
     def _ensure_inner_sync(self) -> ContextAuth:
         if self._inner is not None:
             return self._inner
-        with httpx.Client(timeout=30) as client:
-            secret, agent_id = _fetch_secret(
-                client, self._secret_server_url, self._api_key
-            )
-        return self._build_inner(secret, agent_id)
+        return self._build_inner(*_bundle_get_sync(self._secret_server_url, self._api_key))
 
     async def _ensure_inner_async(self) -> ContextAuth:
         if self._inner is not None:
@@ -686,11 +742,8 @@ class ApiKeyAuth:
         async with self._async_lock:
             if self._inner is not None:
                 return self._inner
-            async with httpx.AsyncClient(timeout=30) as client:
-                secret, agent_id = await _fetch_secret_async(
-                    client, self._secret_server_url, self._api_key
-                )
-            return self._build_inner(secret, agent_id)
+            bundle = await _bundle_get_async(self._secret_server_url, self._api_key)
+            return self._build_inner(*bundle)
 
     def _build_inner(self, secret: dict[str, Any], agent_id: str) -> ContextAuth:
         """Publish (once) the inner ContextAuth from a resolved secret bundle.
@@ -719,6 +772,8 @@ class ApiKeyAuth:
                 consumer_key=secret["consumerKey"],
                 subject=secret["subject"],
                 login_url=secret["loginUrl"],
+                aid=self._aid,
+                xid=self._xid,
                 token_ttl=self._token_ttl,
             )
             self._agent_id = agent_id
@@ -747,6 +802,75 @@ class ApiKeyAuth:
 
 
 # ── Secret-server bundle helpers (module-level so they're easy to unit-test) ──
+
+# Every ApiKeyAuth is one end user, and they share an api key, so the bundle
+# is fetched once per (secret server, api key) and reused for a while. The
+# TTL bounds how long a rotated bundle keeps being used.
+_BUNDLE_TTL_S = 900
+# (secret_server_url, sha256(api_key)) -> (secret, agent_id, reuse_until)
+_BUNDLE_CACHE: dict[tuple[str, str], tuple[dict[str, Any], str, float]] = {}
+_BUNDLE_CACHE_LOCK = Lock()
+# Per-key fetch locks so ApiKeyAuths sharing an api key that cold-start
+# together GET the secret server once (same pattern as the leg-1 locks).
+_BUNDLE_SYNC_LOCKS: dict[tuple[str, str], Lock] = {}
+_BUNDLE_ASYNC_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+
+def _bundle_key(url: str, api_key: str) -> tuple[str, str]:
+    return (url, hashlib.sha256(api_key.encode()).hexdigest())
+
+
+def _bundle_cached(url: str, api_key: str) -> tuple[dict[str, Any], str] | None:
+    with _BUNDLE_CACHE_LOCK:
+        hit = _BUNDLE_CACHE.get(_bundle_key(url, api_key))
+    if hit is None or time.time() >= hit[2]:
+        return None
+    return hit[0], hit[1]
+
+
+def _bundle_store(url: str, api_key: str, bundle: tuple[dict[str, Any], str]) -> None:
+    with _BUNDLE_CACHE_LOCK:
+        _BUNDLE_CACHE[_bundle_key(url, api_key)] = (
+            bundle[0], bundle[1], time.time() + _BUNDLE_TTL_S
+        )
+
+
+def _bundle_get_sync(url: str, api_key: str) -> tuple[dict[str, Any], str]:
+    """Return the cached bundle, fetching it once per key on a miss."""
+    bundle = _bundle_cached(url, api_key)
+    if bundle is not None:
+        return bundle
+    key = _bundle_key(url, api_key)
+    with _BUNDLE_CACHE_LOCK:
+        lock = _BUNDLE_SYNC_LOCKS.setdefault(key, Lock())
+    with lock:
+        bundle = _bundle_cached(url, api_key)
+        if bundle is None:
+            with httpx.Client(timeout=30) as client:
+                bundle = _fetch_secret(client, url, api_key)
+            _bundle_store(url, api_key, bundle)
+        return bundle
+
+
+async def _bundle_get_async(url: str, api_key: str) -> tuple[dict[str, Any], str]:
+    """Async counterpart of :func:`_bundle_get_sync`."""
+    bundle = _bundle_cached(url, api_key)
+    if bundle is not None:
+        return bundle
+    key = _bundle_key(url, api_key)
+    loop = asyncio.get_running_loop()
+    with _BUNDLE_CACHE_LOCK:
+        lock = _BUNDLE_ASYNC_LOCKS.setdefault(loop, {}).setdefault(key, asyncio.Lock())
+    async with lock:
+        bundle = _bundle_cached(url, api_key)
+        if bundle is None:
+            async with httpx.AsyncClient(timeout=30) as client:
+                bundle = await _fetch_secret_async(client, url, api_key)
+            _bundle_store(url, api_key, bundle)
+        return bundle
+
 
 
 def _parse_secret_response(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -964,10 +1088,10 @@ def _build_assertion(
 def _a360_body(core_token: str, aid: str | None, xid: str | None) -> dict[str, str]:
     """Leg-2 (a360 CDP exchange) form body.
 
-    The SDK previously sent only subject_token/type. a360 optionally accepts
-    `aid` (agent id) and `xid` (participant external id) and REJECTS an unknown
-    aid with `access_denied`. Appended only when set, so the None/None default
-    reproduces the original request byte-for-byte.
+    ``aid`` is the agent id and ``xid`` the end user's external id; a360
+    rejects an unknown aid with ``access_denied``. ``ContextAuth`` and
+    ``ApiKeyAuth`` always pass both; a caller that has no xid (e.g. a
+    user-login exchange) passes ``None`` and the field is left out.
     """
     body = {
         "grant_type": "urn:salesforce:grant-type:external:cdp",
@@ -1090,6 +1214,243 @@ async def _a360_exchange_async(
     )
 
 
+def _core_from(r: httpx.Response) -> tuple[str, str]:
+    r.raise_for_status()
+    core = r.json()
+    return core["access_token"], _validate_instance_url(
+        core.get("instance_url", ""), field="core instance_url"
+    )
+
+
+def _jwt_request(
+    login_url: str, consumer_key: str, subject: str, private_key: str, token_ttl: int
+) -> tuple[str, dict[str, str]]:
+    _validate_login_host(login_url)
+    assertion = _build_assertion(login_url, consumer_key, subject, private_key, token_ttl)
+    return (
+        f"https://{login_url}/services/oauth2/token",
+        {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion},
+    )
+
+
+def _jwt_login(
+    client: httpx.Client, login_url: str, consumer_key: str, subject: str,
+    private_key: str, token_ttl: int,
+) -> tuple[str, str]:
+    """Leg 1 (sync): JWT bearer → ``(core_token, core_instance_url)``."""
+    url, data = _jwt_request(login_url, consumer_key, subject, private_key, token_ttl)
+    return _core_from(client.post(url, data=data))
+
+
+async def _jwt_login_async(
+    client: httpx.AsyncClient, login_url: str, consumer_key: str, subject: str,
+    private_key: str, token_ttl: int,
+) -> tuple[str, str]:
+    """Async counterpart of :func:`_jwt_login`."""
+    url, data = _jwt_request(login_url, consumer_key, subject, private_key, token_ttl)
+    return _core_from(await client.post(url, data=data))
+
+
+# ── Shared leg 1 ──────────────────────────────────────────────────────────────
+#
+# Every ContextAuth is one end user (xid), and one service account typically
+# serves thousands of them. Leg 1 (the JWT login) depends only on the
+# connected-app credentials, so ContextAuths built with the same credentials
+# share one core token instead of each logging in: Salesforce rate-limits
+# logins per user, and the service account is that user. Leg 2 (a360, with
+# aid/xid) still runs per ContextAuth.
+#
+# A cached core token is reused for ``token_ttl - _REFRESH_BUFFER`` seconds.
+# The org's session timeout can be shorter than that, so when leg 2 rejects a
+# cached core token with a 4xx, the entry is dropped and leg 1 runs once more.
+# A 400/403 can also mean "this aid/xid isn't allowed", which a fresh login
+# won't fix, so a forced re-login happens at most once per
+# ``_RELOGIN_COOLDOWN_S`` per credential set: one misconfigured end user can't
+# turn every call into a JWT login against the service account's rate limit.
+
+_Leg1Key = tuple[str, str, str, str]
+
+# key -> (core_token, core_instance_url, reuse_until)
+_LEG1_CACHE: dict[_Leg1Key, tuple[str, str, float]] = {}
+_LEG1_CACHE_LOCK = Lock()
+# Per-key login locks so concurrent first calls log in once. Sync callers
+# hold a threading lock across the login; async callers an asyncio lock per
+# event loop (an asyncio.Lock can't be shared across loops).
+_LEG1_SYNC_LOCKS: dict[_Leg1Key, Lock] = {}
+# key -> time of the last re-login forced by a leg-2 rejection.
+_LEG1_RELOGIN_AT: dict[_Leg1Key, float] = {}
+_RELOGIN_COOLDOWN_S = 30.0
+_LEG1_ASYNC_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[_Leg1Key, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+# Leg-2 statuses that can mean "this core token is no longer valid".
+_STALE_CORE_STATUSES = frozenset({400, 401, 403})
+
+
+def _leg1_key(login_url: str, consumer_key: str, subject: str, private_key: str) -> _Leg1Key:
+    # Hash the key so the cache never holds a second copy of it in its keys.
+    digest = hashlib.sha256(private_key.encode()).hexdigest()
+    return (login_url, consumer_key, subject, digest)
+
+
+def _leg1_cached(key: _Leg1Key) -> tuple[str, str] | None:
+    with _LEG1_CACHE_LOCK:
+        hit = _LEG1_CACHE.get(key)
+    if hit is None or time.time() >= hit[2]:
+        return None
+    return hit[0], hit[1]
+
+
+def _leg1_store(key: _Leg1Key, core: tuple[str, str], token_ttl: int) -> None:
+    reuse_until = time.time() + max(token_ttl - _REFRESH_BUFFER, 0)
+    with _LEG1_CACHE_LOCK:
+        _LEG1_CACHE[key] = (core[0], core[1], reuse_until)
+
+
+def _leg1_drop(key: _Leg1Key, core_token: str) -> bool:
+    """Drop a rejected cached core token so the retry logs in again.
+
+    Returns whether to retry. If another caller already replaced the token,
+    retry with theirs (no login). If this credential set re-logged in within
+    ``_RELOGIN_COOLDOWN_S``, keep the token and don't retry: the rejection is
+    most likely this caller's aid/xid, not the core token.
+    """
+    with _LEG1_CACHE_LOCK:
+        hit = _LEG1_CACHE.get(key)
+        if hit is None or hit[0] != core_token:
+            return True
+        now = time.time()
+        if now - _LEG1_RELOGIN_AT.get(key, float("-inf")) < _RELOGIN_COOLDOWN_S:
+            return False
+        _LEG1_RELOGIN_AT[key] = now
+        del _LEG1_CACHE[key]
+        return True
+
+
+def _leg1_sync_lock(key: _Leg1Key) -> Lock:
+    with _LEG1_CACHE_LOCK:
+        return _LEG1_SYNC_LOCKS.setdefault(key, Lock())
+
+
+def _leg1_async_lock(key: _Leg1Key) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _LEG1_CACHE_LOCK:
+        locks = _LEG1_ASYNC_LOCKS.setdefault(loop, {})
+        return locks.setdefault(key, asyncio.Lock())
+
+
+def _is_stale_core(e: Exception) -> bool:
+    return (
+        isinstance(e, httpx.HTTPStatusError)
+        and e.response.status_code in _STALE_CORE_STATUSES
+    )
+
+
+def _clear_shared_caches() -> None:
+    """Forget every shared leg-1 login and secret bundle. For tests."""
+    with _LEG1_CACHE_LOCK:
+        _LEG1_CACHE.clear()
+        _LEG1_SYNC_LOCKS.clear()
+        _LEG1_ASYNC_LOCKS.clear()
+        _LEG1_RELOGIN_AT.clear()
+    with _BUNDLE_CACHE_LOCK:
+        _BUNDLE_CACHE.clear()
+        _BUNDLE_SYNC_LOCKS.clear()
+        _BUNDLE_ASYNC_LOCKS.clear()
+
+
+def _shared_core_sync(
+    client: httpx.Client, key: _Leg1Key, login_url: str, consumer_key: str,
+    subject: str, private_key: str, token_ttl: int,
+) -> tuple[tuple[str, str], bool]:
+    """Return ``((core_token, core_instance_url), from_cache)``."""
+    hit = _leg1_cached(key)
+    if hit is not None:
+        return hit, True
+    with _leg1_sync_lock(key):
+        hit = _leg1_cached(key)
+        if hit is not None:
+            return hit, True
+        core = _jwt_login(client, login_url, consumer_key, subject, private_key, token_ttl)
+        _leg1_store(key, core, token_ttl)
+        return core, False
+
+
+async def _shared_core_async(
+    client: httpx.AsyncClient, key: _Leg1Key, login_url: str, consumer_key: str,
+    subject: str, private_key: str, token_ttl: int,
+) -> tuple[tuple[str, str], bool]:
+    """Async counterpart of :func:`_shared_core_sync`."""
+    hit = _leg1_cached(key)
+    if hit is not None:
+        return hit, True
+    async with _leg1_async_lock(key):
+        hit = _leg1_cached(key)
+        if hit is not None:
+            return hit, True
+        core = await _jwt_login_async(
+            client, login_url, consumer_key, subject, private_key, token_ttl
+        )
+        _leg1_store(key, core, token_ttl)
+        return core, False
+
+
+def _shared_exchange(
+    client: httpx.Client,
+    login_url: str,
+    consumer_key: str,
+    subject: str,
+    private_key: str,
+    token_ttl: int,
+    aid: str | None = None,
+    xid: str | None = None,
+) -> tuple[str, str, float, str, str]:
+    """:func:`_exchange` with leg 1 shared across same-credential callers."""
+    key = _leg1_key(login_url, consumer_key, subject, private_key)
+    (core_token, core_url), cached = _shared_core_sync(
+        client, key, login_url, consumer_key, subject, private_key, token_ttl
+    )
+    try:
+        cdp = _a360_exchange(client, core_url, core_token, aid, xid, token_ttl)
+    except Exception as e:
+        # The cached core token may have outlived the org's session timeout.
+        if not (cached and _is_stale_core(e) and _leg1_drop(key, core_token)):
+            raise
+        (core_token, core_url), _ = _shared_core_sync(
+            client, key, login_url, consumer_key, subject, private_key, token_ttl
+        )
+        cdp = _a360_exchange(client, core_url, core_token, aid, xid, token_ttl)
+    return cdp[0], cdp[1], cdp[2], core_token, core_url
+
+
+async def _shared_exchange_async(
+    client: httpx.AsyncClient,
+    login_url: str,
+    consumer_key: str,
+    subject: str,
+    private_key: str,
+    token_ttl: int,
+    aid: str | None = None,
+    xid: str | None = None,
+) -> tuple[str, str, float, str, str]:
+    """Async counterpart of :func:`_shared_exchange`."""
+    key = _leg1_key(login_url, consumer_key, subject, private_key)
+    (core_token, core_url), cached = await _shared_core_async(
+        client, key, login_url, consumer_key, subject, private_key, token_ttl
+    )
+    try:
+        cdp = await _a360_exchange_async(client, core_url, core_token, aid, xid, token_ttl)
+    except Exception as e:
+        if not (cached and _is_stale_core(e) and _leg1_drop(key, core_token)):
+            raise
+        (core_token, core_url), _ = await _shared_core_async(
+            client, key, login_url, consumer_key, subject, private_key, token_ttl
+        )
+        cdp = await _a360_exchange_async(client, core_url, core_token, aid, xid, token_ttl)
+    return cdp[0], cdp[1], cdp[2], core_token, core_url
+
+
 def _exchange(
     client: httpx.Client,
     login_url: str,
@@ -1106,20 +1467,9 @@ def _exchange(
     can also use them for endpoints that don't take the CDP-exchanged token
     (e.g. ``/services/data/vXX.X/ssot/queryv2`` for Data Cloud queries).
     """
-    _validate_login_host(login_url)
-    assertion = _build_assertion(login_url, consumer_key, subject, private_key, token_ttl)
-
-    r = client.post(
-        f"https://{login_url}/services/oauth2/token",
-        data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion},
+    core_token, core_instance_url = _jwt_login(
+        client, login_url, consumer_key, subject, private_key, token_ttl
     )
-    r.raise_for_status()
-    core = r.json()
-    core_token = core["access_token"]
-    core_instance_url = _validate_instance_url(
-        core.get("instance_url", ""), field="core instance_url"
-    )
-
     cdp_token, base_url, expiry = _a360_exchange(
         client, core_instance_url, core_token, aid, xid, token_ttl
     )
@@ -1137,20 +1487,9 @@ async def _exchange_async(
     xid: str | None = None,
 ) -> tuple[str, str, float, str, str]:
     """Async counterpart of :func:`_exchange`."""
-    _validate_login_host(login_url)
-    assertion = _build_assertion(login_url, consumer_key, subject, private_key, token_ttl)
-
-    r = await client.post(
-        f"https://{login_url}/services/oauth2/token",
-        data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion},
+    core_token, core_instance_url = await _jwt_login_async(
+        client, login_url, consumer_key, subject, private_key, token_ttl
     )
-    r.raise_for_status()
-    core = r.json()
-    core_token = core["access_token"]
-    core_instance_url = _validate_instance_url(
-        core.get("instance_url", ""), field="core instance_url"
-    )
-
     cdp_token, base_url, expiry = await _a360_exchange_async(
         client, core_instance_url, core_token, aid, xid, token_ttl
     )
@@ -1445,16 +1784,25 @@ class UserContextAuth:
     ``ContextAuth`` is leg 1:
 
     * ``ContextAuth`` — leg 1 is a JWT-bearer assertion signed with the connected
-      app's private key; the CDP token acts as a **service account** and any
-      ``owner_id`` may be looked up.
+      app's private key; the CDP token acts as a **service account** on behalf
+      of one end user, its ``xid``.
     * ``UserContextAuth`` — leg 1 is a **refresh_token grant** obtained from the
       user's interactive OAuth login (Authorization Code + PKCE); the CDP token
       acts **as that user** (self-context), so no ``xid`` is sent. The
       resolved ``005…`` is exposed via :attr:`user_id`.
 
     Because the cached token belongs to one user, one instance represents
-    exactly one logged-in user — build a fresh ``UserContextAuth`` (and
-    a fresh adapter) per login session rather than sharing one across users.
+    exactly one logged-in user — build a fresh ``UserContextAuth`` per login
+    session rather than sharing one across users. One adapter serves every
+    user: pass each user's ``UserContextAuth`` per call as ``auth=`` (see
+    ``docs/QUICKSTART.md``).
+
+    **The owner of a call made with it is the signed-in user** —
+    :attr:`user_id`, resolved by the token exchange. Leave ``owner_id=`` off
+    such calls. If you pass one, it must be exactly that id (the 18-character
+    ``005…``; a 15-character form or ``""`` doesn't match): a matching
+    ``owner_id`` is accepted, any other raises ``ValueError`` after the token
+    exchange, before anything is read or written.
 
     Two ways to get the refresh token:
 
@@ -1483,8 +1831,8 @@ class UserContextAuth:
             client. Omit for a public client (consumer key only), e.g. one
             created by :meth:`login`.
         login_url: Salesforce login host, no scheme.
-        aid: Registered agent id for the a360 exchange (a360 rejects an unknown
-            aid with ``access_denied`` — see :func:`_a360_body`).
+        aid: Registered agent id for the a360 exchange. Required: a360 rejects
+            an unknown aid with ``access_denied`` (see :func:`_a360_body`).
         token_ttl: Fallback lifetime when the a360 response omits ``expires_in``.
         on_refresh_token: Called with the new refresh token whenever Salesforce
             rotates it, so the caller can persist it. Runs before leg 2, and its
@@ -1506,7 +1854,7 @@ class UserContextAuth:
         consumer_key: str,
         consumer_secret: str | None = None,
         login_url: str,
-        aid: str | None = None,
+        aid: str,
         token_ttl: int = 3600,
         on_refresh_token: Callable[[str], None] | None = None,
         load_refresh_token: Callable[[], str | None] | None = None,
@@ -1515,6 +1863,8 @@ class UserContextAuth:
             raise ValueError(
                 "UserContextAuth requires a non-empty refresh_token or a load_refresh_token."
             )
+        if not aid:
+            raise ValueError("UserContextAuth requires aid= (the registered agent id).")
         self._refresh_token = refresh_token or ""
         self._consumer_key = consumer_key
         self._consumer_secret = consumer_secret
@@ -1547,8 +1897,8 @@ class UserContextAuth:
         user_id: str,
         consumer_key: str,
         login_url: str,
+        aid: str,
         consumer_secret: str | None = None,
-        aid: str | None = None,
         token_ttl: int = 3600,
     ) -> UserContextAuth:
         """Build the auth for one user, with their refresh token kept in ``store``.
@@ -1578,7 +1928,7 @@ class UserContextAuth:
         *,
         consumer_key: str,
         login_url: str,
-        aid: str | None = None,
+        aid: str,
         scope: str = _pkce.DEFAULT_SCOPE,
         port: int = _pkce.DEFAULT_PORT,
         timeout: float = _pkce.DEFAULT_TIMEOUT,
@@ -1798,8 +2148,14 @@ class UserContextAuth:
             self._expiry = 0.0
 
     def attach(self, client: Any) -> None:
-        if client not in self._attached:
-            self._attached.append(client)
+        # Identity, not ==; copy-on-write so a concurrent _propagate iterates a
+        # stable list.
+        if all(c is not client for c in self._attached):
+            self._attached = [*self._attached, client]
+
+    def detach(self, client: Any) -> None:
+        """Stop syncing ``client``'s ``api_key``. Unknown clients are ignored."""
+        self._attached = [c for c in self._attached if c is not client]
 
     # ── Internal ───────────────────────────────────────────────────────────────
 

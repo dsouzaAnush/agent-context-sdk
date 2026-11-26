@@ -42,6 +42,7 @@ from tests.fixtures.cross_topic_facts import (
     TRAVEL_CONTEXT,
 )
 
+from ._auth import as_owner
 from .conftest import BASE_URL, CONTEXT_URL
 API_KEY = "test-token"
 AGENT_ID = "concierge-bot"
@@ -237,17 +238,14 @@ async def test_cross_topic_application_with_self_driving_adapter(respx_mock) -> 
     adapter = LangGraphAdapter(
         graph=graph,
         agent_id=AGENT_ID,
-        owner_id=OWNER_ID,
-        api_key=API_KEY,
-        base_url=BASE_URL,
         dataspace="default",
     )
     async with adapter:
-        async for _ in adapter.stream("planning travel", S1_CONV):
+        async for _ in adapter.stream("planning travel", S1_CONV, auth=as_owner(OWNER_ID)):
             pass
-        async for _ in adapter.stream("picking a restaurant", S2_CONV):
+        async for _ in adapter.stream("picking a restaurant", S2_CONV, auth=as_owner(OWNER_ID)):
             pass
-        async for _ in adapter.stream("gift ideas", S3_CONV):
+        async for _ in adapter.stream("gift ideas", S3_CONV, auth=as_owner(OWNER_ID)):
             pass
 
     # Three node executions, each saw a SystemMessage with the same

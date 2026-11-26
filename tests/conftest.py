@@ -23,6 +23,16 @@ from agentic_context import Capabilities, Record
 CONTEXT_URL = "https://beacon.example.com/api/v1/agentic/context"
 
 
+@pytest.fixture(autouse=True)
+def _fresh_shared_auth_caches():
+    """Each test starts without shared leg-1 logins or secret bundles."""
+    from agentic_context.auth import _clear_shared_caches
+
+    _clear_shared_caches()
+    yield
+    _clear_shared_caches()
+
+
 @pytest.fixture
 def now() -> datetime:
     return datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)

@@ -144,14 +144,16 @@ def _build_auth(agent_id: str, owner_type_override: str | None) -> tuple[UserCon
     """Thin demo-side wrapper: delegate to the shared ``build_auth`` and derive
     the ``(owner_id, owner_type)`` tuple ace_basic_demo callers expect.
 
-    See ``examples/_demo_auth.py`` for the two auth paths (UserContextAuth
-    active; ContextAuth commented out).
+    See ``examples/_demo_auth.py`` for the two auth paths. The owner is the
+    signed-in user (``UserContextAuth.user_id``) or, for a service-account
+    ``ContextAuth``, its ``xid``.
     """
     auth = build_auth(agent_id)
+    owner_id = getattr(auth, "xid", None) or auth.user_id
     owner_type = owner_type_override or auth.default_owner_type
     source = "--owner-type" if owner_type_override else "auth default"
-    print(f"[auth] signed in as {auth.user_id} (owner_type={owner_type} from {source})")
-    return auth, auth.user_id, owner_type
+    print(f"[auth] signed in as {owner_id} (owner_type={owner_type} from {source})")
+    return auth, owner_id, owner_type
 
 
 async def _auth_bits(auth: UserContextAuth, agent_id: str) -> tuple[dict[str, str], str]:

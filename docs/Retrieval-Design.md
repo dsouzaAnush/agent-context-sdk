@@ -5,6 +5,8 @@
 **Status:** Implemented (v0.4.0)  
 **Branch:** `feature/retrieval-client`
 
+> **Note (per-call auth).** Examples here use the core `IngestionClient` / `RetrievalClient` / `SessionManager` layer, which still takes `base_url` / `api_key` / `owner_id`. Framework adapters build these internally and take no credentials: every Beacon call passes `auth=`, and the owner comes from that auth. See [ADVANCED.md §2](ADVANCED.md#per-call-auth-the-rules) and [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md).
+
 ---
 
 ## Table of Contents

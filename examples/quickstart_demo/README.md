@@ -2,8 +2,10 @@
 
 The ~30-line Claude Agent SDK integration from
 [docs/QUICKSTART.md](../../docs/QUICKSTART.md), as a runnable one-file script.
-Three steps: install → `UserContextAuth.login()` → `ClaudeAdapter(...).apply_to(ClaudeAgentOptions(...))`,
-then one turn through `claude_agent_sdk.query(...)`.
+Three steps: install → `UserContextAuth.login()` → `ClaudeAdapter(agent_id=...).apply_to(ClaudeAgentOptions(...), auth=auth)`,
+then one turn through `claude_agent_sdk.query(...)`. The adapter takes no
+credentials; the signed-in user's auth goes on every call. The demo ends with
+`release(auth)` (the user is done) and `close()` (shutdown).
 
 Use this when onboarding to confirm the full stack works end-to-end for
 Claude: Salesforce auth → Beacon lifecycle → Claude turn with the context pack
@@ -83,11 +85,14 @@ Same as `ace_basic_demo` — the Connected App behind `SF_CONSUMER_KEY` must hav
 The demo imports `build_auth` from the shared [`examples/_demo_auth.py`](../_demo_auth.py).
 To run without a browser popup:
 
-1. In `_demo_auth.py`, uncomment the `ContextAuth` import and the
-   `build_auth_service_account` function.
-2. In `quickstart_demo.py` change the import to
-   `from _demo_auth import build_auth_service_account as build_auth`.
-3. Add `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT`, `BEACON_OWNER_ID` to `ace_agent.env`.
+1. In `quickstart_demo.py` change the import to
+   `from _demo_auth import build_auth_service_account as build_auth`, and drop
+   the `auth.user_id` lines (a `ContextAuth` has no `user_id`; its owner is the `xid`).
+2. Add `SF_PRIVATE_KEY_PATH`, `SF_SUBJECT`, `BEACON_OWNER_ID` to `ace_agent.env`.
+   `BEACON_OWNER_ID` is sent as the exchange's `xid` and becomes the owner.
+
+The adapter call doesn't change: the `ContextAuth(aid=, xid=)` goes per call
+(`apply_to(..., auth=auth)`) exactly like the `UserContextAuth`.
 
 ## Manual install
 

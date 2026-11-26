@@ -5,10 +5,9 @@
 """``context_mode`` — the single knob that drives the self-driving adapter.
 
 ``context_mode`` is one clean kwarg (``auto`` / ``per-turn`` / ``manual``) that
-resolves — in ``__init__`` only — into the two private attrs the fetch / tool
-/ prompt paths read (``_policy`` / ``_install_recall_tool`` /
-``_recall_tool_instruction``). It defaults to ``"auto"``: a bare
-``LangGraphAdapter(graph=…)`` is a self-driving auto adapter with no further
+resolves — in ``__init__`` only — into the private attrs the fetch / prompt
+paths read (``_policy`` / ``_recall_tool_instruction``). It defaults to ``"auto"``: a bare
+``LangGraphAdapter(graph=…)`` is an auto adapter with no further
 configuration. There are no granular constructor knobs and no XOR guard — the
 mode is the whole surface.
 
@@ -21,16 +20,11 @@ Coverage:
   seeds fast context every turn even when the agent never calls the tool
   (``should_fetch`` behaviour pinned in ``test_smart_adapter_policies``).
 - **Seam** — ``NoFetchPolicy`` never fetches (backs manual).
-- **Manager-injection** — an injected ``session_manager`` makes the mode inert:
-  tool off, no seed (the injected manager owns retrieval).
 - **Validation** — an invalid slug raises with the canonical message.
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
-from agentic_context import AsyncSessionManager
 
 from agentic_context_langgraph import (
     EveryTurnPolicy,
@@ -50,9 +44,6 @@ def _make(**overrides):
     kwargs = {
         "graph": _build_graph(),
         "agent_id": "bot",
-        "owner_id": "user-1",
-        "api_key": "tok",
-        "base_url": BASE_URL,
         "dataspace": "default",
     }
     kwargs.update(overrides)
@@ -81,7 +72,6 @@ def test_mode_maps_to_policy_tool_and_instruction(
 ) -> None:
     adapter = _make(**mode_kwargs)
     assert adapter.context_mode == expected_mode
-    assert adapter._install_recall_tool is True
     assert type(adapter.context_policy) is policy_cls
     assert len(adapter.default_tools()) == 2
     assert adapter._resolve_recall_tool_instruction() == instruction
@@ -106,49 +96,14 @@ def test_no_fetch_policy_never_fetches() -> None:
     )
 
 
-# ─── Manager-injection makes the mode inert ──────────────────────────────
-
-
-@pytest.mark.parametrize(
-    "mode_kwargs, expected_mode",
-    [({}, "auto"), ({"context_mode": "per-turn"}, "per-turn")],
-    ids=["default-auto", "explicit-per-turn"],
-)
-def test_injected_session_manager_makes_mode_inert(mode_kwargs, expected_mode) -> None:
-    """A manager-injected adapter: the mode still reports (default auto, or the
-    explicit value — validated, no raise for a valid slug), but the injected
-    manager owns retrieval, so the recall tool is not installed and no
-    instruction is injected."""
-    mgr = MagicMock(spec=AsyncSessionManager)
-    adapter = LangGraphAdapter(
-        agent_id="bot", session_manager=mgr, graph=_build_graph(), **mode_kwargs
-    )
-    assert adapter.context_mode == expected_mode
-    assert adapter._install_recall_tool is False
-    assert adapter.default_tools() == []
-    assert adapter._resolve_recall_tool_instruction() is None
-
-
 # ─── Validation ──────────────────────────────────────────────────────────
 
 
-def _make_manager_injected(**overrides):
-    return LangGraphAdapter(
-        agent_id="bot",
-        session_manager=MagicMock(spec=AsyncSessionManager),
-        graph=_build_graph(),
-        **overrides,
-    )
-
-
 @pytest.mark.parametrize(
-    "factory, bad_slug",
-    [(_make, s) for s in ("on", "off", "agentic", "per_turn", "Auto", "manual ")]
-    # The slug is validated even when the mode is otherwise inert.
-    + [(_make_manager_injected, "bogus")],
-    ids=["on", "off", "agentic", "per_turn", "Auto", "manual-trailing-space",
-         "manager-injection-bogus"],
+    "bad_slug",
+    ["on", "off", "agentic", "per_turn", "Auto", "manual "],
+    ids=["on", "off", "agentic", "per_turn", "Auto", "manual-trailing-space"],
 )
-def test_invalid_context_mode_slug_raises(factory, bad_slug: str) -> None:
+def test_invalid_context_mode_slug_raises(bad_slug: str) -> None:
     with pytest.raises(ValueError, match="must be one of 'auto', 'per-turn', 'manual'"):
-        factory(context_mode=bad_slug)
+        _make(context_mode=bad_slug)

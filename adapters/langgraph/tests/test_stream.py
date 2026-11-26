@@ -18,11 +18,7 @@ import json
 import httpx
 import pytest
 import respx
-from agentic_context import (
-    AsyncIngestionClient,
-    AsyncSessionManager,
-    Record,
-)
+from agentic_context import Record
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Command
 
@@ -36,41 +32,39 @@ from agentic_context_langgraph.adapter import (
 # One ReAct tool turn, in order.
 TOOL_TURN = ["user_message", "agent_reasoning", "tool_call", "tool_result", "agent_response"]
 
+from ._auth import AUTH  # noqa: E402
 from .conftest import (
-    BASE_URL,
     CONTEXT_URL,
     FAKE_RESPONSE,
     REACT_REASONING,
     _build_graph,
     _build_graph_with_tool,
     _build_react_graph,
+    make_adapter,
     mock_beacon_endpoints,
 )
 
 
 
-def _make_async_mgr(client: AsyncIngestionClient) -> AsyncSessionManager:
-    return AsyncSessionManager(
-        client, agent_id="bot", owner_id="user-1", session_id="ses-1"
-    )
+async def _close_turn_manager(adapter: LangGraphAdapter) -> None:
+    """Close ses-1's manager up front so the turn's ingest fails ("Session already closed")."""
+    _, owner, conn = await adapter._conns.resolve("ses-1", None, AUTH)
+    await adapter._mgr_for("ses-1", owner, conn).close()
 
 
 @respx.mock
 async def test_stream_simple_graph_two_records_per_turn(respx_mock):
     mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_graph()
-        )
+    async with make_adapter(graph=_build_graph()) as adapter:
         records: list[Record] = []
-        async for r in adapter.stream({"messages": [("human", "hi")]}, "ses-1"):
+        async for r in adapter.stream({"messages": [("human", "hi")]}, "ses-1", auth=AUTH):
             records.append(r)
 
     types = [r.event_type for r in records]
     assert "user_message" in types
     assert "agent_response" in types
-    assert {r.interaction_id for r in records} == {"turn-ses-1-0"}
+    (iid,) = {r.interaction_id for r in records}
+    assert iid.startswith("turn-ses-1-")
     user = next(r for r in records if r.event_type == "user_message")
     assert user.participant_id == "user-1"  # defaults to the session owner
     assert user.content == "hi"
@@ -91,13 +85,9 @@ def _posted_batches(routes: dict) -> list[list[str]]:
 async def test_stream_captures_sync_node_tool_records_without_hooks(respx_mock):
     """Tool records from a sync node (worker thread) are captured with no hooks set."""
     routes = mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_graph_with_tool()
-        )
+    async with make_adapter(graph=_build_graph_with_tool()) as adapter:
         records: list[Record] = []
-        async for r in adapter.stream({"messages": [("human", "go")]}, "ses-1"):
+        async for r in adapter.stream({"messages": [("human", "go")]}, "ses-1", auth=AUTH):
             records.append(r)
         await adapter.close()
 
@@ -105,7 +95,8 @@ async def test_stream_captures_sync_node_tool_records_without_hooks(respx_mock):
     assert "user_message" in yielded_types
     assert "tool_call" in yielded_types
     assert "tool_result" in yielded_types
-    assert all(r.interaction_id == "turn-ses-1-0" for r in records)
+    assert len({r.interaction_id for r in records}) == 1
+    assert records[0].interaction_id.startswith("turn-ses-1-")
     assert _posted_batches(routes) == [yielded_types]
 
 
@@ -113,25 +104,19 @@ async def test_stream_captures_sync_node_tool_records_without_hooks(respx_mock):
 async def test_stream_posts_one_ordered_batch_per_turn(respx_mock):
     """Each tool turn ingests as one chronological POST — N turns, N POSTs."""
     routes = mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_react_graph()
-        )
+    async with make_adapter(graph=_build_react_graph()) as adapter:
         turns: list[list[Record]] = []
         for text in ("where?", "and now?"):
             turn: list[Record] = []
-            async for r in adapter.stream({"messages": [("human", text)]}, "ses-1"):
+            async for r in adapter.stream({"messages": [("human", text)]}, "ses-1", auth=AUTH):
                 turn.append(r)
             turns.append(turn)
         await adapter.close()
 
     assert [[r.event_type for r in t] for t in turns] == [TOOL_TURN, TOOL_TURN]
     assert _posted_batches(routes) == [TOOL_TURN, TOOL_TURN]
-    assert [{r.interaction_id for r in t} for t in turns] == [
-        {"turn-ses-1-0"},
-        {"turn-ses-1-1"},
-    ]
+    ids = [{r.interaction_id for r in t} for t in turns]
+    assert all(len(i) == 1 for i in ids) and ids[0] != ids[1]
     first = turns[0]
     reasoning = next(r for r in first if r.event_type == "agent_reasoning")
     assert reasoning.variable == {"OutputValueText": REACT_REASONING}
@@ -147,14 +132,8 @@ async def test_stream_posts_one_ordered_batch_per_turn(respx_mock):
 async def test_stream_tool_error_still_emits_tool_result(respx_mock):
     """A tool that raises closes its tool_call with an error tool_result."""
     routes = mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=mgr,
-            graph=_build_react_graph(tool_raises=True),
-        )
-        turn = [r async for r in adapter.stream({"messages": [("human", "x")]}, "ses-1")]
+    async with make_adapter(graph=_build_react_graph(tool_raises=True)) as adapter:
+        turn = [r async for r in adapter.stream({"messages": [("human", "x")]}, "ses-1", auth=AUTH)]
         await adapter.close()
 
     assert [r.event_type for r in turn] == TOOL_TURN
@@ -209,11 +188,8 @@ async def test_tool_capture_handler_gets_no_non_tool_events(respx_mock, monkeypa
             _ToolCaptureHandler, name, lambda self, *a, _n=name, **k: seen.append(_n),
             raising=False,
         )
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=_make_async_mgr(client), graph=_build_react_graph()
-        )
-        turn = [r async for r in adapter.stream({"messages": [("human", "x")]}, "ses-1")]
+    async with make_adapter(graph=_build_react_graph()) as adapter:
+        turn = [r async for r in adapter.stream({"messages": [("human", "x")]}, "ses-1", auth=AUTH)]
         await adapter.close()
 
     assert seen == []
@@ -225,16 +201,10 @@ async def test_stream_tool_interrupt_is_not_a_tool_error(respx_mock):
     """interrupt() in a tool is HITL control flow: no error result, no on_error."""
     routes = mock_beacon_endpoints(respx_mock)
     errors: list = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client),
-            graph=_build_react_graph(tool_interrupts=True),
-            on_error=errors.append,
-        )
-        async for _ in adapter.stream({"messages": [("human", "x")]}, "ses-1"):
+    async with make_adapter(graph=_build_react_graph(tool_interrupts=True), on_error=errors.append) as adapter:
+        async for _ in adapter.stream({"messages": [("human", "x")]}, "ses-1", auth=AUTH):
             pass
-        async for _ in adapter.stream(Command(resume="yes"), "ses-1"):
+        async for _ in adapter.stream(Command(resume="yes"), "ses-1", auth=AUTH):
             pass
         await adapter.close()
 
@@ -258,16 +228,10 @@ async def test_stream_cancelled_tool_gets_error_result(respx_mock):
     """
     routes = mock_beacon_endpoints(respx_mock)
     errors: list = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client),
-            graph=_build_react_graph(tool_delay=5),
-            on_error=errors.append,
-        )
+    async with make_adapter(graph=_build_react_graph(tool_delay=5), on_error=errors.append) as adapter:
 
         async def consume():
-            async for _ in adapter.stream({"messages": [("human", "x")]}, "ses-1"):
+            async for _ in adapter.stream({"messages": [("human", "x")]}, "ses-1", auth=AUTH):
                 pass
 
         with pytest.raises(asyncio.TimeoutError):
@@ -287,15 +251,9 @@ async def test_stream_cancelled_tool_gets_error_result(respx_mock):
 async def test_stream_graph_error_still_ingests_partial_turn(respx_mock):
     """A turn that raises after its tool ran still posts what it captured, once."""
     routes = mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=mgr,
-            graph=_build_react_graph(fail_after_tool=True),
-        )
+    async with make_adapter(graph=_build_react_graph(fail_after_tool=True)) as adapter:
         with pytest.raises(RuntimeError, match="model boom"):
-            async for _ in adapter.stream({"messages": [("human", "where?")]}, "ses-1"):
+            async for _ in adapter.stream({"messages": [("human", "where?")]}, "ses-1", auth=AUTH):
                 pass
         await adapter.close()
 
@@ -309,17 +267,10 @@ async def test_stream_partial_ingest_failure_does_not_mask_graph_error(respx_moc
     """A failed partial-turn ingest goes to on_error; the graph error still raises."""
     mock_beacon_endpoints(respx_mock)
     errors: list = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=mgr,
-            graph=_build_react_graph(fail_after_tool=True),
-            on_error=errors.append,
-        )
-        await mgr.close()  # the turn's ingest will raise "Session already closed"
+    async with make_adapter(graph=_build_react_graph(fail_after_tool=True), on_error=errors.append) as adapter:
+        await _close_turn_manager(adapter)
         with pytest.raises(RuntimeError, match="model boom"):
-            async for _ in adapter.stream({"messages": [("human", "where?")]}, "ses-1"):
+            async for _ in adapter.stream({"messages": [("human", "where?")]}, "ses-1", auth=AUTH):
                 pass
 
     assert [e.phase for e in errors] == ["stream", "ingest"]
@@ -330,12 +281,10 @@ async def test_stream_partial_ingest_failure_does_not_mask_graph_error(respx_moc
 async def test_stream_completed_turn_ingest_failure_raises(respx_mock):
     """With no other error in flight, a failed turn ingest propagates."""
     mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(agent_id="bot", session_manager=mgr, graph=_build_graph())
-        await mgr.close()
+    async with make_adapter(graph=_build_graph()) as adapter:
+        await _close_turn_manager(adapter)
         with pytest.raises(RuntimeError, match="closed"):
-            async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1"):
+            async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1", auth=AUTH):
                 pass
 
 
@@ -344,14 +293,8 @@ async def test_stream_records_after_close_are_reported(respx_mock):
     """close() mid-turn sends what exists; later records go to on_error, not silence."""
     routes = mock_beacon_endpoints(respx_mock)
     errors: list = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=_make_async_mgr(client),
-            graph=_build_react_graph(),
-            on_error=errors.append,
-        )
-        stream = adapter.stream({"messages": [("human", "x")]}, "ses-1")
+    async with make_adapter(graph=_build_react_graph(), on_error=errors.append) as adapter:
+        stream = adapter.stream({"messages": [("human", "x")]}, "ses-1", auth=AUTH)
         await stream.__anext__()
         await adapter.close()
         rest = [r.event_type async for r in stream]
@@ -366,12 +309,8 @@ async def test_stream_records_after_close_are_reported(respx_mock):
 async def test_stream_early_exit_ingests_partial_turn(respx_mock):
     """Closing the stream early still posts the records yielded so far."""
     routes = mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_graph()
-        )
-        stream = adapter.stream({"messages": [("human", "hi")]}, "ses-1")
+    async with make_adapter(graph=_build_graph()) as adapter:
+        stream = adapter.stream({"messages": [("human", "hi")]}, "ses-1", auth=AUTH)
         first = await stream.__anext__()
         await stream.aclose()
         await adapter.close()
@@ -385,12 +324,8 @@ async def test_stream_early_exit_ingests_partial_turn(respx_mock):
 async def test_stream_abandoned_turn_is_flushed_by_close(respx_mock, how):
     """break / an exception in the loop body, then close(): the partial turn lands."""
     routes = mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_react_graph()
-        )
-        stream = adapter.stream({"messages": [("human", "where?")]}, "ses-1")
+    async with make_adapter(graph=_build_react_graph()) as adapter:
+        stream = adapter.stream({"messages": [("human", "where?")]}, "ses-1", auth=AUTH)
         try:
             async for _ in stream:
                 if how == "break":
@@ -408,9 +343,6 @@ async def test_stream_abandoned_turn_is_flushed_by_close(respx_mock, how):
 def _self_driving(graph) -> LangGraphAdapter:
     return LangGraphAdapter(
         agent_id="bot",
-        owner_id="user-1",
-        api_key="tok",
-        base_url=BASE_URL,
         dataspace="default",
         graph=graph,
     )
@@ -422,9 +354,9 @@ async def test_self_driving_stream_batches_per_turn_and_flushes_on_exit(respx_mo
     routes = mock_beacon_endpoints(respx_mock)
     respx_mock.post(CONTEXT_URL).mock(return_value=httpx.Response(200, json={}))
     async with _self_driving(_build_react_graph()) as adapter:
-        async for _ in adapter.stream("where?", "ses-1"):
+        async for _ in adapter.stream("where?", "ses-1", auth=AUTH):
             pass
-        stream = adapter.stream("again?", "ses-1")
+        stream = adapter.stream("again?", "ses-1", auth=AUTH)
         async for _ in stream:
             break
     await stream.aclose()
@@ -437,7 +369,7 @@ async def test_end_session_flushes_abandoned_turn_without_reviving_manager(respx
     routes = mock_beacon_endpoints(respx_mock)
     respx_mock.post(CONTEXT_URL).mock(return_value=httpx.Response(200, json={}))
     async with _self_driving(_build_react_graph()) as adapter:
-        stream = adapter.stream("where?", "ses-1")
+        stream = adapter.stream("where?", "ses-1", auth=AUTH)
         async for _ in stream:
             break
         await adapter.end_session("ses-1")
@@ -454,7 +386,7 @@ async def test_end_session_only_flushes_its_own_session(respx_mock):
     async with _self_driving(_build_react_graph()) as adapter:
         streams = {}
         for sid in ("ses-a", "ses-b"):
-            streams[sid] = adapter.stream(f"hi {sid}", sid)
+            streams[sid] = adapter.stream(f"hi {sid}", sid, auth=AUTH)
             await streams[sid].__anext__()
         await adapter.end_session("ses-a")
         assert len(routes["add_entries"].calls) == 1
@@ -471,37 +403,26 @@ async def test_end_session_only_flushes_its_own_session(respx_mock):
 @respx.mock
 async def test_stream_multi_turn_distinct_interaction_ids(respx_mock):
     mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=mgr,
-            graph=_build_graph(responses=["a", "b"]),
-        )
+    async with make_adapter(graph=_build_graph(responses=["a", "b"])) as adapter:
         first: list[Record] = []
-        async for r in adapter.stream({"messages": [("human", "1st")]}, "ses-1"):
+        async for r in adapter.stream({"messages": [("human", "1st")]}, "ses-1", auth=AUTH):
             first.append(r)
         second: list[Record] = []
-        async for r in adapter.stream({"messages": [("human", "2nd")]}, "ses-1"):
+        async for r in adapter.stream({"messages": [("human", "2nd")]}, "ses-1", auth=AUTH):
             second.append(r)
 
-    assert {r.interaction_id for r in first} == {"turn-ses-1-0"}
-    assert {r.interaction_id for r in second} == {"turn-ses-1-1"}
+    (first_id,) = {r.interaction_id for r in first}
+    (second_id,) = {r.interaction_id for r in second}
+    assert first_id.startswith("turn-ses-1-") and second_id.startswith("turn-ses-1-")
+    assert first_id != second_id
 
 
 @respx.mock
 async def test_stream_tool_error_fires_on_error_phase_tool(respx_mock):
     mock_beacon_endpoints(respx_mock)
     errors: list = []
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot",
-            session_manager=mgr,
-            graph=_build_graph_with_tool(raise_in_tool=True),
-            on_error=errors.append,
-        )
-        async for _ in adapter.stream({"messages": [("human", "go")]}, "ses-1"):
+    async with make_adapter(graph=_build_graph_with_tool(raise_in_tool=True), on_error=errors.append) as adapter:
+        async for _ in adapter.stream({"messages": [("human", "go")]}, "ses-1", auth=AUTH):
             pass
 
     tool_phase = [e for e in errors if e.phase == "tool"]
@@ -511,12 +432,8 @@ async def test_stream_tool_error_fires_on_error_phase_tool(respx_mock):
 @respx.mock
 async def test_stream_end_to_end_posts_lifecycle_in_order(respx_mock):
     routes = mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_graph()
-        )
-        async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1"):
+    async with make_adapter(graph=_build_graph()) as adapter:
+        async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1", auth=AUTH):
             pass
         await adapter.close()
 
@@ -536,13 +453,9 @@ async def test_stream_end_to_end_posts_lifecycle_in_order(respx_mock):
 @respx.mock
 async def test_stream_user_input_extraction(respx_mock, message):
     mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_graph()
-        )
+    async with make_adapter(graph=_build_graph()) as adapter:
         records: list[Record] = []
-        async for r in adapter.stream({"messages": [message]}, "ses-1"):
+        async for r in adapter.stream({"messages": [message]}, "ses-1", auth=AUTH):
             records.append(r)
     user = next(r for r in records if r.event_type == "user_message")
     assert user.content == "hello there"
@@ -551,16 +464,51 @@ async def test_stream_user_input_extraction(respx_mock, message):
 @respx.mock
 async def test_stream_no_user_message_when_inputs_have_none(respx_mock):
     mock_beacon_endpoints(respx_mock)
-    async with AsyncIngestionClient(base_url=BASE_URL, api_key="t") as client:
-        mgr = _make_async_mgr(client)
-        adapter = LangGraphAdapter(
-            agent_id="bot", session_manager=mgr, graph=_build_graph()
-        )
+    async with make_adapter(graph=_build_graph()) as adapter:
         records: list[Record] = []
         async for r in adapter.stream(
             {"messages": [SystemMessage(content="you are a bot")]},
             "ses-1",
+            auth=AUTH,
         ):
             records.append(r)
     types = [r.event_type for r in records]
     assert "user_message" not in types
+
+
+@respx.mock
+async def test_stream_reasoning_classifier_reply_makes_tool_call_text_a_message(respx_mock):
+    """``reasoning_classifier`` returning "reply" records tool-call text as a Message."""
+    routes = mock_beacon_endpoints(respx_mock)
+    async with make_adapter(
+        graph=_build_react_graph(), reasoning_classifier=lambda msg: "reply",
+    ) as adapter:
+        turn = [r async for r in adapter.stream({"messages": [("human", "where?")]}, "ses-1", auth=AUTH)]
+        await adapter.close()
+
+    expected = ["user_message", "agent_response", "tool_call", "tool_result", "agent_response"]
+    assert [r.event_type for r in turn] == expected
+    assert _posted_batches(routes) == [expected]
+    lead = next(r for r in turn if r.event_type == "agent_response")
+    assert (lead.category, lead.content, lead.variable) == ("Message", REACT_REASONING, None)
+
+
+@respx.mock
+async def test_stream_reasoning_classifier_gets_the_tool_calling_ai_message(respx_mock):
+    """Stream passes the classifier the AIMessage that carries the tool call."""
+    from langchain_core.messages import AIMessage
+
+    seen: list = []
+
+    def classify(msg):
+        seen.append(msg)
+        return "reasoning"
+
+    mock_beacon_endpoints(respx_mock)
+    async with make_adapter(graph=_build_react_graph(), reasoning_classifier=classify) as adapter:
+        turn = [r async for r in adapter.stream({"messages": [("human", "where?")]}, "ses-1", auth=AUTH)]
+        await adapter.close()
+
+    assert len(seen) == 1  # only the tool-calling message is classified
+    assert isinstance(seen[0], AIMessage) and seen[0].tool_calls
+    assert [r.event_type for r in turn] == TOOL_TURN

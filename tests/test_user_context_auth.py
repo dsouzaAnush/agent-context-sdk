@@ -150,6 +150,7 @@ def test_user_context_auth_has_no_xid_parameter():
         UserContextAuth(
             refresh_token=FAKE_REFRESH_TOKEN, consumer_key=FAKE_CONSUMER_KEY,
             login_url=FAKE_LOGIN_URL, xid="005EXPLICITxxxxxAAA",
+            aid="agent-1",
         )
 
 
@@ -225,6 +226,7 @@ def test_user_context_auth_get_token_exposes_user_id_without_xid(respx_mock):
         consumer_key=FAKE_CONSUMER_KEY,
         consumer_secret=FAKE_CONSUMER_SECRET,
         login_url=FAKE_LOGIN_URL,
+        aid="agent-1",
     )
     token, base_url = auth.get_token()
 
@@ -244,7 +246,7 @@ def test_user_context_auth_get_token_exposes_user_id_without_xid(respx_mock):
 )
 def test_user_context_auth_requires_refresh_token_or_loader(kwargs, match):
     with pytest.raises(ValueError, match=match):
-        UserContextAuth(consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL, **kwargs)
+        UserContextAuth(consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL, aid="agent-1", **kwargs)
 
 
 # ── Public client (consumer key only) + refresh-token rotation ───────────────
@@ -293,6 +295,7 @@ def test_refresh_token_rotation_is_reported_and_used_next(
         consumer_key=FAKE_CONSUMER_KEY,
         login_url=FAKE_LOGIN_URL,
         on_refresh_token=rotated.append,
+        aid="agent-1",
     )
     auth.get_token()
     assert rotated == expected_reported
@@ -348,7 +351,7 @@ def test_login_rejects_non_salesforce_host_before_opening_browser(monkeypatch):
 
     monkeypatch.setattr("agentic_context._pkce.pkce_login", boom)
     with pytest.raises(ValueError, match="allowlist"):
-        UserContextAuth.login(consumer_key=FAKE_CONSUMER_KEY, login_url="evil.example.com")
+        UserContextAuth.login(consumer_key=FAKE_CONSUMER_KEY, login_url="evil.example.com", aid="agent-1")
 
 
 def _drive_callback(query_for):
@@ -670,6 +673,7 @@ async def test_refresh_invalid_grant_raises_reauth_required_without_retry(respx_
     auth = UserContextAuth(
         refresh_token=FAKE_REFRESH_TOKEN, consumer_key=FAKE_CONSUMER_KEY,
         login_url=FAKE_LOGIN_URL,
+        aid="agent-1",
     )
     with pytest.raises(ReauthRequired, match="expired access/refresh token") as exc:
         await auth.aget_token() if is_async else auth.get_token()
@@ -711,7 +715,7 @@ def test_load_refresh_token_precedence(respx_mock, constructor_token, stored, ex
     kwargs = {} if constructor_token is None else {"refresh_token": constructor_token}
     UserContextAuth(
         consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL,
-        load_refresh_token=lambda: stored, **kwargs,
+        load_refresh_token=lambda: stored, aid="agent-1", **kwargs,
     ).get_token()
     assert _leg1_form(leg1)["refresh_token"] == expected_sent
 
@@ -721,6 +725,7 @@ def test_no_stored_token_raises_reauth_required_without_post(respx_mock):
     auth = UserContextAuth(
         consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL,
         load_refresh_token=lambda: None,
+        aid="agent-1",
     )
     with pytest.raises(ReauthRequired) as exc:
         auth.get_token()
@@ -754,6 +759,7 @@ async def test_invalid_grant_retries_once_with_token_rotated_by_another_replica(
 
     auth = UserContextAuth(
         consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL, load_refresh_token=load,
+        aid="agent-1",
     )
     token = await auth.aget_token() if is_async else auth.get_token()
     assert token == (FAKE_CDP_TOKEN, FAKE_INSTANCE_URL)
@@ -789,6 +795,7 @@ def test_retry_after_leg2_failure_keeps_rotated_token_when_store_lags(respx_mock
     auth = UserContextAuth(
         consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL,
         load_refresh_token=lambda: "old",
+        aid="agent-1",
     )
     assert auth.get_token() == (FAKE_CDP_TOKEN, FAKE_INSTANCE_URL)
     sent = [parse_qs(c.request.content.decode())["refresh_token"][0] for c in leg1_route.calls]
@@ -802,6 +809,7 @@ def test_invalid_grant_with_unchanged_stored_token_raises(respx_mock):
     auth = UserContextAuth(
         consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL,
         load_refresh_token=lambda: "revoked",
+        aid="agent-1",
     )
     with pytest.raises(ReauthRequired):
         auth.get_token()
@@ -897,13 +905,13 @@ def test_login_success_and_denial_are_audited(monkeypatch, caplog):
     token = {"refresh_token": "r", "id": FAKE_ID_URL}
     monkeypatch.setattr(_pkce_module(), "pkce_login", lambda **kw: token)
     with caplog.at_level("INFO", logger="agentic_context.auth"):
-        UserContextAuth.login(consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL)
+        UserContextAuth.login(consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL, aid="agent-1")
 
         def boom(**kw):
             raise TimeoutError("Timed out")
         monkeypatch.setattr(_pkce_module(), "pkce_login", boom)
         with pytest.raises(TimeoutError):
-            UserContextAuth.login(consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL)
+            UserContextAuth.login(consumer_key=FAKE_CONSUMER_KEY, login_url=FAKE_LOGIN_URL, aid="agent-1")
     ok, denied = _audit_records(caplog)
     assert (ok.outcome, ok.method, ok.source_ip, ok.user_id) == (
         "success", "loopback", "127.0.0.1", FAKE_USER_ID)

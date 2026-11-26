@@ -19,10 +19,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from agentic_context import CONTEXT_PACK_INSTRUCTION
 from agentic_context_adk import CONTEXT_PACK_INSTRUCTION as ADK_INSTRUCTION
 from agentic_context_adk import GoogleAdkAdapter
+
+from agentic_context import CONTEXT_PACK_INSTRUCTION
+
+from .conftest import in_turn, use_mock_connection
 
 pytest.register_assert_rewrite("context_pack_contract")
 from context_pack_contract import PACK, ContextPackToolContract  # noqa: E402
@@ -36,26 +38,26 @@ def _adapter_with_mock_pack(pack_return=PACK, *,
     """Adapter wired so the pack tool resolves a live client + turn context.
 
     Pins ``context_mode="manual"`` (no auto-seed) and mocks the pack-tool seams:
-    ``_ensure_clients`` (no-op), ``_retrieval`` (the pack client), and
-    ``_current_manager`` (a stub carrying ``_session_id``). Owner resolves to the
-    construction-time ``_default_owner`` because no turn ContextVar is set.
+    a mock connection every session is bound to (owner ``user@test.com``), its
+    ``retrieval`` (the pack client), and ``_current_manager`` (a stub carrying
+    ``_session_id``).
     """
-    mgr = AsyncMock()
-    adapter = GoogleAdkAdapter(
-        agent_id="test-agent", owner_id="user@test.com", session_manager=mgr,
-        context_mode="manual",
-    )
-    adapter._ensure_clients = AsyncMock()
+    adapter = GoogleAdkAdapter(agent_id="test-agent", context_mode="manual")
     if retrieval is ...:
-        rc = AsyncMock()
-        rc.get_context_pack = AsyncMock(return_value=pack_return)
-        adapter._retrieval = rc
-    else:
-        adapter._retrieval = retrieval  # e.g. None to exercise the no-client path
+        retrieval = AsyncMock()
+        retrieval.get_context_pack = AsyncMock(return_value=pack_return)
+    # retrieval=None exercises the no-client path.
+    use_mock_connection(adapter, retrieval=retrieval, owner="user@test.com")
     adapter._current_manager = MagicMock(
         return_value=SimpleNamespace(_session_id="conv-1"),
     )
     return adapter
+
+
+def _conn(adapter: GoogleAdkAdapter):
+    """The mock connection ``_adapter_with_mock_pack`` registered."""
+    (slot,) = adapter._users._by_key.values()
+    return slot.conn
 
 
 def _make_pack_tool(adapter, valid_pack_ids, **kw):
@@ -72,23 +74,31 @@ class _Harness:
     instruction = ADK_INSTRUCTION
 
     def __init__(self) -> None:
-        self.adapter = _adapter_with_mock_pack(PACK)
-        self.retrieval = self.adapter._retrieval
+        self.real = _adapter_with_mock_pack(PACK)
+        self.adapter = self.real
+        self.retrieval = _conn(self.real).retrieval
 
     def set_pack_response(self, return_value=None, *, raises=None) -> None:
         self.retrieval.get_context_pack = AsyncMock(return_value=return_value, side_effect=raises)
 
+    def pack_versions(self) -> dict[str, int]:
+        return self.real._pack_catalog.versions
+
+    def catalog_block(self) -> str:
+        return self.real._pack_catalog.block
+
     def make_tool(self, pack_ids):
-        return _make_pack_tool(self.adapter, pack_ids)
+        return _make_pack_tool(self.real, pack_ids)
 
     async def invoke(self, tool, **args) -> dict:
-        return await tool.func(**args)
+        with in_turn(self.conversation_id):
+            return await tool.func(**args)
 
     async def load_catalog(self, packs) -> None:
         self.retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": packs})
-        await self.adapter._inject_context_pack_list(
+        await self.real._inject_context_pack_list(
             SimpleNamespace(config=SimpleNamespace(system_instruction="BASE")),
-            is_conversation_open=True,
+            is_conversation_open=True, session_id=self.conversation_id,
         )
 
 
@@ -117,7 +127,8 @@ async def test_no_client_degrades_to_not_ready():
     adapter = _adapter_with_mock_pack(retrieval=None)
     tool = _make_pack_tool(adapter, ["PlanRules"])
 
-    result = await tool.func(context_pack_id="PlanRules")
+    with in_turn("conv-1"):
+        result = await tool.func(context_pack_id="PlanRules")
 
     assert result["status"] == "not_ready"
     assert "retrieval client" in result["detail"]
@@ -128,27 +139,29 @@ async def test_param_defaults_merge_with_query():
     adapter = _adapter_with_mock_pack(PACK)
     tool = _make_pack_tool(adapter, ["PlanRules"], param_defaults={"policy_type": "MEDICAL"})
 
-    await tool.func(context_pack_id="PlanRules", query="copay")
+    with in_turn("conv-1"):
+        await tool.func(context_pack_id="PlanRules", query="copay")
 
-    _, kwargs = adapter._retrieval.get_context_pack.call_args
+    _, kwargs = _conn(adapter).retrieval.get_context_pack.call_args
     assert kwargs["params"] == {"policy_type": "MEDICAL", "query": "copay"}
 
 
 @pytest.mark.asyncio
 async def test_empty_catalog_keeps_constructor_fallback():
     adapter = _adapter_with_mock_pack(PACK)
-    adapter._retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
+    _conn(adapter).retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
     tool = _make_pack_tool(adapter, ["PlanRules"])
 
     req = SimpleNamespace(config=SimpleNamespace(system_instruction="BASE"))
-    await adapter._inject_context_pack_list(req, is_conversation_open=True)
-    adapter._retrieval.get_context_pack_list.reset_mock()
-    await adapter._inject_context_pack_list(req, is_conversation_open=False)
-    adapter._retrieval.get_context_pack_list.assert_not_awaited()
-    result = await tool.func(context_pack_id="PlanRules")
+    await adapter._inject_context_pack_list(req, is_conversation_open=True, session_id="conv-1")
+    _conn(adapter).retrieval.get_context_pack_list.reset_mock()
+    await adapter._inject_context_pack_list(req, is_conversation_open=False, session_id="conv-1")
+    _conn(adapter).retrieval.get_context_pack_list.assert_not_awaited()
+    with in_turn("conv-1"):
+        result = await tool.func(context_pack_id="PlanRules")
 
-    assert adapter._allowed_pack_ids == set()
-    assert adapter._allowed_context_pack_list == "[Available context packs]\n{}"
+    assert adapter._pack_catalog.ids == set()
+    assert adapter._pack_catalog.block == "[Available context packs]\n{}"
     assert result["status"] == "ok"
 
 
@@ -158,19 +171,19 @@ async def test_empty_catalog_keeps_constructor_fallback():
 @pytest.mark.asyncio
 async def test_get_context_pack_instruction_pins_server_text_per_session():
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_system_prompt = AsyncMock(side_effect=["SERVER V1", "SERVER V2"])
+    _conn(adapter).retrieval.get_system_prompt = AsyncMock(side_effect=["SERVER V1", "SERVER V2"])
 
     assert await adapter.get_context_pack_instruction("conv-1") == "SERVER V1"
     assert await adapter.get_context_pack_instruction("conv-1") == "SERVER V1"
     assert await adapter.get_context_pack_instruction("conv-2") == "SERVER V2"
-    assert adapter._retrieval.get_system_prompt.await_count == 2
-    adapter._retrieval.get_system_prompt.assert_awaited_with("context_pack_instruction")
+    assert _conn(adapter).retrieval.get_system_prompt.await_count == 2
+    _conn(adapter).retrieval.get_system_prompt.assert_awaited_with("context_pack_instruction")
 
 
 @pytest.mark.asyncio
 async def test_get_context_pack_instruction_404_falls_back_to_bundled():
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_system_prompt = AsyncMock(return_value=None)
+    _conn(adapter).retrieval.get_system_prompt = AsyncMock(return_value=None)
 
     assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
 
@@ -178,7 +191,7 @@ async def test_get_context_pack_instruction_404_falls_back_to_bundled():
 @pytest.mark.asyncio
 async def test_get_context_pack_instruction_error_pins_fallback_for_session():
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_system_prompt = AsyncMock(
+    _conn(adapter).retrieval.get_system_prompt = AsyncMock(
         side_effect=[RuntimeError("boom"), "SERVER PROMPT"],
     )
 
@@ -186,23 +199,21 @@ async def test_get_context_pack_instruction_error_pins_fallback_for_session():
     assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
     # Within the failure cooldown a new session also skips the fetch.
     assert await adapter.get_context_pack_instruction("conv-2") == CONTEXT_PACK_INSTRUCTION
-    assert adapter._retrieval.get_system_prompt.await_count == 1
+    assert _conn(adapter).retrieval.get_system_prompt.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_get_context_pack_instruction_no_client_falls_back_unpinned():
-    # Manager-injection or pre-_ensure_clients scenarios leave _retrieval=None;
+    # A connection without a retrieval client has no reader;
     # the helper degrades to the bundled text without pinning it, so a later
     # turn with a client still fetches.
     adapter = _adapter_with_mock_pack(retrieval=None)
-    adapter._ensure_clients = AsyncMock()  # should NOT be awaited
 
     assert await adapter.get_context_pack_instruction("conv-1") == CONTEXT_PACK_INSTRUCTION
-    adapter._ensure_clients.assert_not_awaited()
 
     rc = AsyncMock()
     rc.get_system_prompt = AsyncMock(return_value="SERVER PROMPT")
-    adapter._retrieval = rc
+    _conn(adapter).retrieval = rc
     assert await adapter.get_context_pack_instruction("conv-1") == "SERVER PROMPT"
 
 
@@ -216,8 +227,8 @@ def _llm_request(system_instruction):
 @pytest.mark.asyncio
 async def test_inject_puts_instruction_between_base_and_catalog():
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_system_prompt = AsyncMock(return_value="SERVER INSTR")
-    adapter._retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
+    _conn(adapter).retrieval.get_system_prompt = AsyncMock(return_value="SERVER INSTR")
+    _conn(adapter).retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
 
     req = _llm_request("BASE")
     await adapter._inject_context_pack_list(req, is_conversation_open=True, session_id="conv-1")
@@ -230,33 +241,35 @@ async def test_inject_puts_instruction_between_base_and_catalog():
 @pytest.mark.asyncio
 async def test_inject_skips_instruction_when_catalog_is_empty():
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
+    _conn(adapter).retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
 
     req = _llm_request("BASE")
     await adapter._inject_context_pack_list(req, is_conversation_open=True, session_id="conv-1")
 
     assert req.config.system_instruction == "BASE\n\n[Available context packs]\n{}"
-    adapter._retrieval.get_system_prompt.assert_not_awaited()
+    _conn(adapter).retrieval.get_system_prompt.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_inject_without_session_uses_bundled_instruction():
+async def test_inject_without_session_reads_nothing():
+    # No session → no bound auth → no connection: no catalog, no instruction.
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
+    _conn(adapter).retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
 
     req = _llm_request(None)
     await adapter._inject_context_pack_list(req, is_conversation_open=True)
 
-    assert req.config.system_instruction.startswith(CONTEXT_PACK_INSTRUCTION)
-    adapter._retrieval.get_system_prompt.assert_not_awaited()
+    assert req.config.system_instruction == "[Available context packs]\n{}"
+    _conn(adapter).retrieval.get_context_pack_list.assert_not_awaited()
+    _conn(adapter).retrieval.get_system_prompt.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("already_there", ["server", "bundled"])
 async def test_inject_skips_instruction_already_in_agent_prompt(already_there):
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_system_prompt = AsyncMock(return_value="SERVER INSTR")
-    adapter._retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
+    _conn(adapter).retrieval.get_system_prompt = AsyncMock(return_value="SERVER INSTR")
+    _conn(adapter).retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "d"}]})
     text = "SERVER INSTR" if already_there == "server" else CONTEXT_PACK_INSTRUCTION
     base = f"{text}\n\nMY PROMPT"
 
@@ -269,7 +282,7 @@ async def test_inject_skips_instruction_already_in_agent_prompt(already_there):
 @pytest.mark.asyncio
 async def test_inject_is_idempotent_within_a_request():
     adapter = _adapter_with_mock_pack()
-    adapter._retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
+    _conn(adapter).retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
 
     req = _llm_request("BASE")
     await adapter._inject_context_pack_list(req, is_conversation_open=True, session_id="conv-1")
@@ -285,7 +298,8 @@ async def test_whole_number_float_version_is_accepted():
     adapter = _adapter_with_mock_pack(PACK)
     tool = _make_pack_tool(adapter, ["PlanRules"])
 
-    result = await tool.func(context_pack_id="PlanRules", context_pack_version=3.0)
+    with in_turn("conv-1"):
+        result = await tool.func(context_pack_id="PlanRules", context_pack_version=3.0)
 
     assert result["status"] == "ok"
 
@@ -295,6 +309,7 @@ async def test_fractional_float_version_is_rejected():
     adapter = _adapter_with_mock_pack(PACK)
     tool = _make_pack_tool(adapter, ["PlanRules"])
 
-    result = await tool.func(context_pack_id="PlanRules", context_pack_version=3.5)
+    with in_turn("conv-1"):
+        result = await tool.func(context_pack_id="PlanRules", context_pack_version=3.5)
 
     assert result["status"] == "invalid_version"

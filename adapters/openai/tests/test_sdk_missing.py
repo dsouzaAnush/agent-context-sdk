@@ -21,7 +21,6 @@ test modules stub ``agents``.
 from __future__ import annotations
 
 import warnings
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -31,14 +30,6 @@ from agentic_context_openai.adapter import (
     _SDK_MODULE,
     _require_sdk,
 )
-
-CREDS = {
-    "private_key": "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----",
-    "consumer_key": "3MVG.test",
-    "subject": "user@org.com",
-    "login_url": "login.salesforce.com",
-}
-
 
 def _block_import(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make ``importlib.import_module(_SDK_MODULE)`` fail as if the SDK is absent."""
@@ -67,14 +58,8 @@ def test_require_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _construct_with_mocked_transport() -> None:
-    """Build an OpenAIAdapter with auth + clients mocked (no network, no real SDK)."""
-    with patch("agentic_context_openai.adapter.AsyncIngestionClient"), \
-         patch("agentic_context_openai.adapter.AsyncRetrievalClient"), \
-         patch("agentic_context_openai.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = ("test-token", "https://beacon.test")
-        MockAuth.return_value = auth_inst
-        adapter_mod.OpenAIAdapter(agent_id="a", owner_id="u", **CREDS)
+    """Build a credential-free OpenAIAdapter: construction opens no connection."""
+    adapter_mod.OpenAIAdapter(agent_id="a")
 
 
 def test_constructor_warns_only_when_sdk_missing(monkeypatch: pytest.MonkeyPatch) -> None:

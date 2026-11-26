@@ -37,20 +37,18 @@ if "claude_agent_sdk" not in sys.modules:
     mock_sdk.ClaudeAgentOptions = _MockClaudeAgentOptions
     sys.modules["claude_agent_sdk"] = mock_sdk
 
+from datetime import datetime, timezone  # noqa: E402
+
+from agentic_context import Record  # noqa: E402
 from agentic_context_claude import ClaudeAdapter
+
+from ._auth import ctx_auth, signed_in  # noqa: F401
+
+# One end user (owner = xid) for the tests that don't care which.
+AUTH = ctx_auth("user-001")
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
-# Inline credentials used across constructor tests. The static base_url/api_key
-# path is gone — the adapter now always builds a ContextAuth. The client-mock
-# fixtures below also patch ContextAuth so the JWT → CDP exchange is faked
-# (get_token() returns a deterministic token + base_url) and no network runs.
-CREDS = {
-    "private_key": "-----BEGIN PRIVATE KEY-----\nMIIfake\n-----END PRIVATE KEY-----",
-    "consumer_key": "3MVG.test",
-    "subject": "user@org.com",
-    "login_url": "login.salesforce.com",
-}
 FAKE_TOKEN = "test-key"
 FAKE_BASE_URL = "https://beacon.test"
 
@@ -58,12 +56,8 @@ FAKE_BASE_URL = "https://beacon.test"
 @pytest.fixture
 def mock_clients():
     """Mock sync clients + faked ContextAuth exchange."""
-    with patch("agentic_context_claude.adapter.IngestionClient") as MockIngestion, \
-         patch("agentic_context_claude.adapter.RetrievalClient") as MockRetrieval, \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = (FAKE_TOKEN, FAKE_BASE_URL)
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.IngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.RetrievalClient") as MockRetrieval:
         ingestion = MagicMock()
         ingestion.create_conversation.return_value = {}
         ingestion.create_session.return_value = {}
@@ -86,12 +80,8 @@ def mock_clients():
 @pytest.fixture
 def mock_async_clients():
     """Mock async clients + faked ContextAuth exchange."""
-    with patch("agentic_context_claude.adapter.AsyncIngestionClient") as MockIngestion, \
-         patch("agentic_context_claude.adapter.AsyncRetrievalClient") as MockRetrieval, \
-         patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-        auth_inst = MagicMock()
-        auth_inst.get_token.return_value = (FAKE_TOKEN, FAKE_BASE_URL)
-        MockAuth.return_value = auth_inst
+    with patch("agentic_context._connections.AsyncIngestionClient") as MockIngestion, \
+         patch("agentic_context._connections.AsyncRetrievalClient") as MockRetrieval:
         ingestion = MagicMock()
         ingestion.create_conversation = AsyncMock(return_value={})
         ingestion.create_session = AsyncMock(return_value={})
@@ -114,157 +104,113 @@ def mock_async_clients():
 # ─── Constructor ─────────────────────────────────────────────────────────────
 
 class TestConstructor:
-    def test_minimal_constructor(self, mock_async_clients) -> None:
-        """Requires agent_id + ContextAuth credentials (here: inline creds)."""
-        adapter = ClaudeAdapter(
-            agent_id="my-agent",
-            owner_id="user-001",
-            **CREDS,
-        )
+    def test_minimal_constructor(self) -> None:
+        """Only agent_id: the adapter holds no credentials and opens nothing."""
+        adapter = ClaudeAdapter(agent_id="my-agent")
         assert adapter.agent_id == "my-agent"
         assert adapter._use_async is True  # default
         assert adapter._sessions == {}  # no sessions until accessed
 
-    def test_sync_mode(self, mock_clients) -> None:
-        adapter = ClaudeAdapter(
-            agent_id="my-agent",
-            owner_id="user-001",
-            **CREDS,
-            use_async=False,
-        )
+    def test_sync_mode(self) -> None:
+        adapter = ClaudeAdapter(agent_id="my-agent", use_async=False)
         assert adapter._use_async is False
 
     @pytest.mark.parametrize(
-        "owner", [{}, {"owner_id": ""}], ids=["missing", "empty-string"],
+        "kwargs",
+        [
+            {"owner_id": "o"},
+            {"auth": object()},
+            {"private_key": "k", "consumer_key": "c", "subject": "s", "login_url": "l"},
+            {"secrets_api_key": "key"},
+            {"secrets_url": "https://secrets.internal"},
+        ],
+        ids=["owner_id", "auth", "inline-credentials", "secrets-api-key", "secrets-url"],
     )
-    def test_owner_id_is_required(self, mock_async_clients, owner) -> None:
-        """owner_id has no default — a shared adapter must not attribute
-        transcripts to a placeholder owner. An empty string is rejected too."""
-        with pytest.raises(ValueError, match="requires owner_id"):
-            ClaudeAdapter(agent_id="my-agent", **owner, **CREDS)
+    def test_constructor_takes_no_credentials_or_owner(self, kwargs) -> None:
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            ClaudeAdapter(agent_id="a", **kwargs)
 
 
-# ─── Credential-based auth (ContextAuth) ──────────────────────────────────────
+# ─── Per-call auth ────────────────────────────────────────────────────────────
 
 class TestAuth:
-    """Credential / ContextAuth wiring — mirrors the GoogleAdkAdapter surface."""
-
-    def test_shared_auth_instance_used(self, mock_async_clients) -> None:
-        """A shared ContextAuth is used as-is: token+base_url come from it, it
-        is threaded into both core clients (so their 401-retry path can
-        re-fetch), and both clients are attach()-ed for refresh propagation."""
-        auth = MagicMock()
-        auth.get_token.return_value = ("cdp-token", "https://beacon.from-auth")
-
-        with patch("agentic_context_claude.adapter.AsyncIngestionClient") as MockIng, \
-             patch("agentic_context_claude.adapter.AsyncRetrievalClient") as MockRet:
-            MockIng.return_value = MagicMock()
-            MockRet.return_value = MagicMock()
-            adapter = ClaudeAdapter(agent_id="a", owner_id="o", auth=auth)
-            assert MockIng.call_args.kwargs["auth"] is auth
-            assert MockRet.call_args.kwargs["auth"] is auth
-
-        assert adapter._auth is auth
-        auth.get_token.assert_called_once()
-        # base_url discovered from the exchange, not passed in
-        assert adapter._base_url == "https://beacon.from-auth"
-        # both shared clients registered for refresh propagation
-        assert auth.attach.call_count == 2
-
-    def test_inline_credentials_build_context_auth(self, mock_async_clients) -> None:
-        """private_key + consumer_key + subject + login_url → SDK builds ContextAuth."""
-        with patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-            inst = MagicMock()
-            inst.get_token.return_value = ("cdp-token", "https://beacon.exchanged")
-            MockAuth.return_value = inst
-
-            adapter = ClaudeAdapter(
-                agent_id="a",
-                owner_id="o",
-                private_key="-----BEGIN PRIVATE KEY-----\n...",
-                consumer_key="3MVG...",
-                subject="user@org.com",
-                login_url="login.salesforce.com",
-            )
-
-            MockAuth.assert_called_once()
-            assert adapter._auth is inst
-            assert adapter._base_url == "https://beacon.exchanged"
-
-    def test_shared_auth_takes_precedence_over_inline_credentials(self, mock_async_clients) -> None:
-        """A shared auth= instance wins over inline credentials — the SDK does
-        not build a second ContextAuth when one is supplied."""
-        auth = MagicMock()
-        auth.get_token.return_value = ("cdp-token", "https://beacon.from-auth")
-        with patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-            adapter = ClaudeAdapter(
-                agent_id="a", owner_id="o", auth=auth, **CREDS,
-            )
-            MockAuth.assert_not_called()  # inline creds ignored when auth= given
-        assert adapter._auth is auth
-        assert adapter._base_url == "https://beacon.from-auth"
+    """Every Beacon call takes the end user's auth=; the owner comes from it."""
 
     @pytest.mark.parametrize(
-        "creds",
+        "call",
         [
-            {},
-            {"private_key": "-----BEGIN PRIVATE KEY-----\n...", "consumer_key": "3MVG..."},
+            lambda a: a.start_session("ses-1"),
+            lambda a: a.get_context("ses-1"),
+            lambda a: a.get_session("ses-1"),
+            lambda a: a.list_sessions(),
+            lambda a: a.push("ses-1", {"transcript_path": "t", "session_id": "s"}),
+            lambda a: a.ingest("ses-1", [MagicMock()]),
         ],
-        ids=["no-credentials", "partial-inline-credentials"],
+        ids=["start_session", "get_context", "get_session", "list_sessions", "push", "ingest"],
     )
-    def test_missing_or_partial_credentials_raise(self, creds) -> None:
-        """Neither a shared auth=, complete inline credentials, nor
-        secrets_api_key → clear ValueError listing all three options. Incomplete
-        inline creds (missing subject/login_url) raise too, never a silent
-        fallback to an unauthenticated client."""
-        with pytest.raises(ValueError, match="requires credentials"):
-            ClaudeAdapter(agent_id="a", owner_id="o", **creds)
+    async def test_every_beacon_call_requires_auth(self, mock_async_clients, call) -> None:
+        adapter = ClaudeAdapter(agent_id="a")
+        with pytest.raises(ValueError, match="auth= is required"):
+            await call(adapter)
+        mock_async_clients["ingestion"].create_conversation.assert_not_called()
+        await adapter.close()
 
-    @pytest.mark.parametrize(
-        ("url_kwargs", "expected_url"),
-        [({}, None), ({"secrets_url": "https://secrets.internal"}, "https://secrets.internal")],
-        ids=["env-fallback-url", "custom-url"],
-    )
-    def test_secrets_api_key_builds_auth_via_apikeyauth(
-        self, mock_async_clients, url_kwargs, expected_url,
+    def test_hooks_and_tools_require_auth(self, mock_async_clients) -> None:
+        adapter = ClaudeAdapter(agent_id="a")
+        with pytest.raises(ValueError, match="auth= is required"):
+            adapter.hooks("ses-1")
+        with pytest.raises(ValueError, match="auth= takes a UserContextAuth"):
+            adapter.hooks("ses-1", auth=object())
+
+    async def test_context_auth_owner_is_xid_and_owner_id_is_ignored(self, mock_async_clients) -> None:
+        """The connection is built from the auth's own token; owner = xid even
+        when a different owner_id is passed."""
+        with patch("agentic_context._connections.AsyncIngestionClient") as MockIng, \
+             patch("agentic_context._connections.AsyncRetrievalClient") as MockRet:
+            MockIng.return_value = mock_async_clients["ingestion"]
+            MockRet.return_value = mock_async_clients["retrieval"]
+            adapter = ClaudeAdapter(agent_id="a")
+            auth = ctx_auth("cust-42")
+            await adapter.start_session("ses-1", owner_id="someone-else", auth=auth)
+            assert MockIng.call_args.kwargs["auth"] is auth
+            assert MockIng.call_args.kwargs["api_key"] == "tok-cust-42"
+            assert MockIng.call_args.kwargs["base_url"] == "https://beacon.test"
+        assert [k[1] for k in adapter._sessions] == ["cust-42"]
+        assert auth.exchanges == 1
+        await adapter.close()
+
+    async def test_one_auth_serves_all_its_owners_sessions_until_released(
+        self, mock_async_clients,
     ) -> None:
-        """secrets_api_key= → adapter builds an ApiKeyAuth (which downloads the
-        creds from the secrets server on first token fetch). With no
-        secrets_url, secret_server_url=None defers to ApiKeyAuth's env fallback
-        (AGENTIC_CONTEXT_SECRET_SERVER_URL); a custom URL is passed through."""
-        with patch("agentic_context_claude.adapter.ApiKeyAuth") as MockApiKeyAuth, \
-             patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-            inst = MagicMock()
-            inst.get_token.return_value = ("cdp-token", "https://beacon.viakey")
-            MockApiKeyAuth.return_value = inst
+        adapter = ClaudeAdapter(agent_id="a")
+        auth = ctx_auth("cust-1")
+        await adapter.start_session("ses-1", auth=auth)
+        await adapter.start_session("ses-2", auth=auth)
+        assert auth.exchanges == 1  # one connection for both conversations
+        # end_session drops local state only; the auth stays usable.
+        await adapter.end_session("ses-1")
+        await adapter.start_session("ses-3", auth=auth)
+        assert auth.exchanges == 1
+        await adapter.release(auth)
+        assert adapter._sessions == {}
+        with pytest.raises(RuntimeError, match="was released"):
+            await adapter.start_session("ses-4", auth=auth)
+        await adapter.close()
 
-            adapter = ClaudeAdapter(
-                agent_id="a", owner_id="o", secrets_api_key="the-key", **url_kwargs,
-            )
+    async def test_user_context_auth_owner_id_must_match(self, mock_async_clients) -> None:
+        adapter = ClaudeAdapter(agent_id="a")
+        alice = signed_in("alice-id")
+        await adapter.start_session("ses-1", owner_id="alice-id", auth=alice)
+        with pytest.raises(ValueError, match="doesn't match the signed-in user"):
+            await adapter.start_session("ses-1", owner_id="bob-id", auth=alice)
+        await adapter.close()
 
-            MockApiKeyAuth.assert_called_once()
-            assert MockApiKeyAuth.call_args.args[0] == "the-key"
-            assert MockApiKeyAuth.call_args.kwargs["secret_server_url"] == expected_url
-            # No ContextAuth(...) built directly on the api-key path.
-            MockAuth.assert_not_called()
-            assert adapter._auth is inst
-            assert adapter._base_url == "https://beacon.viakey"
+    async def test_context_pack_instruction_without_auth_is_bundled_text(self) -> None:
+        from agentic_context import CONTEXT_PACK_INSTRUCTION
 
-    def test_inline_credentials_take_precedence_over_secrets_api_key(
-        self, mock_async_clients
-    ) -> None:
-        """Explicit inline creds win over secrets_api_key — the broker is not
-        contacted when full credentials are already supplied."""
-        with patch("agentic_context_claude.adapter.ApiKeyAuth") as MockApiKeyAuth, \
-             patch("agentic_context_claude.adapter.ContextAuth") as MockAuth:
-            inst = MagicMock()
-            inst.get_token.return_value = ("cdp-token", "https://beacon.inline")
-            MockAuth.return_value = inst
-
-            ClaudeAdapter(agent_id="a", owner_id="o", secrets_api_key="broker-key", **CREDS)
-
-            MockAuth.assert_called_once()          # inline creds → direct build
-            MockApiKeyAuth.assert_not_called()     # broker never called
+        adapter = ClaudeAdapter(agent_id="a")
+        assert await adapter.get_context_pack_instruction("ses-1") == CONTEXT_PACK_INSTRUCTION
+        await adapter.close()
 
 
 # ─── Push (Async, Per-Turn) ──────────────────────────────────────────────────
@@ -274,15 +220,14 @@ class TestPushAsync:
     async def test_push_triggers_lazy_lifecycle_and_ingests(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
         await adapter.push("ses-001", {
             "session_id": "ses-001",
             "transcript_path": str(FIXTURES / "sample_transcript.jsonl"),
             "last_assistant_message": "Your order has been delivered!",
-        })
+        },
+            auth=AUTH,)
 
         # Let background task complete
         await asyncio.sleep(0.05)
@@ -310,11 +255,9 @@ class TestPushAsync:
     async def test_push_no_op_on_incomplete_input(self, mock_async_clients, input_data) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        await adapter.push("ses-001", input_data)
+        await adapter.push("ses-001", input_data, auth=AUTH)
 
         mock_async_clients["ingestion"].add_entries.assert_not_called()
 
@@ -325,13 +268,13 @@ class TestPushSync:
     def test_push_ingests_records(self, mock_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
             use_async=False,
         )
 
         # Create a session manager then push directly (sync)
-        manager = adapter._get_or_create_manager("ses-001")
+        manager = adapter._get_or_create_manager(
+            "ses-001", "user-001", adapter._conns.resolve_sync("ses-001", None, AUTH)[2],
+        )
         records = adapter._extract_turn(
             str(FIXTURES / "sample_transcript.jsonl"),
             "ses-001",
@@ -346,19 +289,23 @@ class TestPushSync:
 
     def test_session_manager_carries_framework_agent_label(self, mock_clients) -> None:
         adapter = ClaudeAdapter(
-            agent_id="agent-support", owner_id="user-001", **CREDS, use_async=False,
+            agent_id="agent-support", use_async=False,
         )
-        manager = adapter._get_or_create_manager("ses-001")
+        manager = adapter._get_or_create_manager(
+            "ses-001", "user-001", adapter._conns.resolve_sync("ses-001", None, AUTH)[2],
+        )
         assert manager._agent_participant_variable["AiAgentType"] == "ClaudeAgentSDK"
         assert manager._agent_participant_variable["AiAgentApiName"] == "agent-support"
 
     def test_agent_participant_variable_full_override_wins(self, mock_clients) -> None:
         custom = {"AiAgentType": "MyRuntime", "AiAgentApiName": "override"}
         adapter = ClaudeAdapter(
-            agent_id="agent-support", owner_id="user-001", **CREDS, use_async=False,
+            agent_id="agent-support", use_async=False,
             agent_participant_variable=custom,
         )
-        manager = adapter._get_or_create_manager("ses-001")
+        manager = adapter._get_or_create_manager(
+            "ses-001", "user-001", adapter._conns.resolve_sync("ses-001", None, AUTH)[2],
+        )
         assert manager._agent_participant_variable == custom
 
 
@@ -369,7 +316,7 @@ class TestTurnGrouping:
 
     def test_turn_records_share_one_interaction_id(self, mock_clients, tmp_path) -> None:
         adapter = ClaudeAdapter(
-            agent_id="agent-support", owner_id="user-001", **CREDS, use_async=False,
+            agent_id="agent-support", use_async=False,
         )
         transcript = tmp_path / "t.jsonl"
         transcript.write_text((FIXTURES / "sample_transcript.jsonl").read_text())
@@ -387,6 +334,52 @@ class TestTurnGrouping:
         assert [r.event_type for r in turn2] == ["user_message", "agent_response"]
         assert {r.interaction_id for r in turn2} == {"turn-ses-001-usr-900"}
 
+    def test_pre_tool_text_survives_as_reasoning(self, mock_clients, tmp_path) -> None:
+        """Text sent with a tool call is kept as a Trace; only the final reply is a Message."""
+        adapter = ClaudeAdapter(agent_id="agent-support", use_async=False)
+        transcript = tmp_path / "t.jsonl"
+        rows = [
+            {"type": "user", "uuid": "u1", "timestamp": "2026-06-08T20:00:00Z",
+             "message": {"role": "user", "content": "hi"}},
+            {"type": "assistant", "uuid": "a1", "timestamp": "2026-06-08T20:00:01Z",
+             "message": {"id": "msg_A", "role": "assistant",
+                         "content": [{"type": "text", "text": "Let me look you up."}]}},
+            {"type": "assistant", "uuid": "a2", "timestamp": "2026-06-08T20:00:01Z",
+             "message": {"id": "msg_A", "role": "assistant", "content": [
+                 {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}}]}},
+            {"type": "user", "uuid": "u2", "timestamp": "2026-06-08T20:00:02Z",
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+        ]
+        transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+        turn = adapter._extract_turn(str(transcript), "ses-001", "Here you go.")
+        assert [r.event_type for r in turn] == [
+            "user_message", "agent_reasoning", "tool_call", "tool_result", "agent_response",
+        ]
+        assert turn[1].content is None
+        assert turn[1].variable == {"OutputValueText": "Let me look you up."}
+        assert turn[-1].content == "Here you go."
+
+    def test_turn_stopped_on_a_tool_call_keeps_its_text_once(self, mock_clients, tmp_path) -> None:
+        """Stopped right after [text, tool_use]: the Stop hook reports that text
+        as the last message, so it is the reply, not also reasoning."""
+        adapter = ClaudeAdapter(agent_id="agent-support", use_async=False)
+        transcript = tmp_path / "t.jsonl"
+        rows = [
+            {"type": "user", "uuid": "u1", "timestamp": "2026-06-08T20:00:00Z",
+             "message": {"role": "user", "content": "hi"}},
+            {"type": "assistant", "uuid": "a1", "timestamp": "2026-06-08T20:00:01Z",
+             "message": {"id": "msg_A", "role": "assistant", "content": [
+                 {"type": "text", "text": "Let me look you up."},
+                 {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}}]}},
+        ]
+        transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+        turn = adapter._extract_turn(str(transcript), "ses-001", "Let me look you up.")
+        assert [r.event_type for r in turn] == ["user_message", "tool_call", "agent_response"]
+        assert turn[-1].content == "Let me look you up."
+
 
 # ─── Beacon Wire Format ──────────────────────────────────────────────────────
 
@@ -395,15 +388,14 @@ class TestBeaconWireFormat:
     async def test_entry_has_required_fields(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
         await adapter.push("ses-001", {
             "session_id": "ses-001",
             "transcript_path": str(FIXTURES / "sample_transcript.jsonl"),
             "last_assistant_message": "Your order is delivered!",
-        })
+        },
+            auth=AUTH,)
 
         await asyncio.sleep(0.05)
 
@@ -429,15 +421,14 @@ class TestBeaconWireFormat:
     async def test_tool_name_on_both_call_and_result(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
         await adapter.push("ses-001", {
             "session_id": "ses-001",
             "transcript_path": str(FIXTURES / "sample_transcript.jsonl"),
             "last_assistant_message": "Done!",
-        })
+        },
+            auth=AUTH,)
 
         await asyncio.sleep(0.05)
 
@@ -458,25 +449,20 @@ class TestRetrieval:
     async def test_get_context(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        result = await adapter.get_context("ses-123")
+        result = await adapter.get_context("ses-123", auth=AUTH)
         assert result == {"summary": "async context"}
         mock_async_clients["retrieval"].get_context.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_get_context_cold_call_scopes_to_owner(self, mock_async_clients) -> None:
-        """A cold get_context (unseen session_id) must scope to the passed
-        owner_id, not fall back to the adapter default."""
+        """A cold get_context (unseen session_id) scopes to the auth's owner."""
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="default-owner",
-            **CREDS,
         )
 
-        await adapter.get_context("cold-sid", owner_id="real-user@example.com")
+        await adapter.get_context("cold-sid", auth=ctx_auth("real-user@example.com"))
         # SessionManager.get_context passes (session_id, owner_id, agent_id).
         args = mock_async_clients["retrieval"].get_context.call_args[0]
         assert args[0] == "cold-sid"
@@ -486,54 +472,45 @@ class TestRetrieval:
     async def test_get_session(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        result = await adapter.get_session("ses-123")
+        result = await adapter.get_session("ses-123", auth=AUTH)
         assert result == {"entries": []}
 
     @pytest.mark.asyncio
     async def test_list_sessions(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        result = await adapter.list_sessions()
+        result = await adapter.list_sessions(auth=AUTH)
         assert result == [{"id": "conv-1"}]
-        # Defaults to the adapter's own owner.
+        # Scoped to the auth's owner (its xid).
         mock_async_clients["retrieval"].list_conversations.assert_called_with(
-            "user-001", "agent-support", owner_type=adapter._owner_type,
+            "user-001", "agent-support", owner_type="individual",
         )
 
     @pytest.mark.asyncio
     async def test_list_sessions_scopes_to_passed_owner(self, mock_async_clients) -> None:
-        """list_sessions(owner_id) must query Beacon for THAT owner, not the
-        adapter default — otherwise a process-wide adapter leaks other users'
-        conversations into the caller's list."""
+        """list_sessions queries Beacon for the auth's owner, whatever owner_id
+        says — a process-wide adapter never lists another user's conversations."""
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="default-owner",
-            **CREDS,
         )
 
-        await adapter.list_sessions(owner_id="someone-else@example.com")
+        await adapter.list_sessions(owner_id="someone-else@example.com", auth=ctx_auth("cust-7"))
         mock_async_clients["retrieval"].list_conversations.assert_called_with(
-            "someone-else@example.com", "agent-support", owner_type=adapter._owner_type,
+            "cust-7", "agent-support", owner_type="individual",
         )
 
     @pytest.mark.asyncio
     async def test_get_context_returns_none_without_session(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
         # No session accessed yet → returns None
-        result = await adapter.get_context()
+        result = await adapter.get_context(auth=AUTH)
         assert result is None
 
 
@@ -544,11 +521,9 @@ class TestEagerLifecycle:
     async def test_start_session_creates_lifecycle(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        result = await adapter.start_session("ses-new", title="Test")
+        result = await adapter.start_session("ses-new", title="Test", auth=AUTH)
 
         assert result["sessionId"] == "ses-new"
         mock_async_clients["ingestion"].create_conversation.assert_called_once()
@@ -559,11 +534,9 @@ class TestEagerLifecycle:
     async def test_start_session_then_push_skips_lifecycle(self, mock_async_clients) -> None:
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        await adapter.start_session("ses-eager")
+        await adapter.start_session("ses-eager", auth=AUTH)
 
         # Reset to track subsequent calls
         mock_async_clients["ingestion"].reset_mock()
@@ -573,7 +546,8 @@ class TestEagerLifecycle:
             "session_id": "ses-eager",
             "transcript_path": str(FIXTURES / "sample_transcript.jsonl"),
             "last_assistant_message": "Hi!",
-        })
+        },
+            auth=AUTH,)
 
         await asyncio.sleep(0.05)
 
@@ -590,12 +564,10 @@ class TestEagerLifecycle:
 
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
         # First call works
-        await adapter.start_session("ses-return")
+        await adapter.start_session("ses-return", auth=AUTH)
 
         # Simulate returning user — 409 on lifecycle
         mock_async_clients["ingestion"].create_conversation = AsyncMock(
@@ -609,12 +581,12 @@ class TestEagerLifecycle:
         )
 
         # Reset internal session state to simulate fresh adapter
-        manager = adapter._sessions["ses-return"]
+        (manager,) = adapter._sessions.values()
         manager._conversation_created = False
         manager._session_created = False
 
         # Should not raise (409 = success)
-        result = await adapter.start_session("ses-return")
+        result = await adapter.start_session("ses-return", auth=AUTH)
         assert result["sessionId"] == "ses-return"
 
 
@@ -626,33 +598,38 @@ class TestMultiSession:
         """One adapter instance manages N sessions."""
         adapter = ClaudeAdapter(
             agent_id="my-agent",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        await adapter.start_session("ses-1")
-        await adapter.start_session("ses-2")
+        await adapter.start_session("ses-1", auth=AUTH)
+        await adapter.start_session("ses-2", auth=AUTH)
 
-        assert "ses-1" in adapter._sessions
-        assert "ses-2" in adapter._sessions
+        assert {sid for sid, _, _ in adapter._sessions} == {"ses-1", "ses-2"}
         assert len(adapter._sessions) == 2
 
     @pytest.mark.asyncio
     async def test_hooks_creates_session_manager_lazily(self, mock_async_clients) -> None:
-        """hooks() creates a session manager without calling start_session."""
+        """hooks() builds nothing up front: the session manager is created when
+        a callback first fires (no start_session needed)."""
         adapter = ClaudeAdapter(
             agent_id="my-agent",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        assert len(adapter._sessions) == 0
-
-        hooks = adapter.hooks("ses-lazy", "user-001")
-
-        assert "ses-lazy" in adapter._sessions
+        hooks = adapter.hooks("ses-lazy", auth=AUTH)
+        assert adapter._sessions == {}
         assert "UserPromptSubmit" in hooks
         assert "Stop" in hooks
+
+        await hooks["Stop"][0].hooks[0](
+            {
+                "session_id": "ses-lazy",
+                "transcript_path": str(FIXTURES / "sample_transcript.jsonl"),
+                "last_assistant_message": "Done!",
+            },
+            None,
+            {"signal": None},
+        )
+        await asyncio.sleep(0.05)
+        assert [k[:2] for k in adapter._sessions] == [("ses-lazy", "user-001")]
 
     @pytest.mark.asyncio
     async def test_hooks_merges_existing_hooks(self, mock_async_clients) -> None:
@@ -662,15 +639,13 @@ class TestMultiSession:
 
         adapter = ClaudeAdapter(
             agent_id="my-agent",
-            owner_id="user-001",
-            **CREDS,
         )
 
         my_stop = HookMatcher(matcher=".*", hooks=["my_stop_cb"])
         my_pretool = HookMatcher(matcher="Bash", hooks=["my_pretool_cb"])
         existing = {"PreToolUse": [my_pretool], "Stop": [my_stop]}
 
-        merged = adapter.hooks("ses-1", "user-001", existing_hooks=existing)
+        merged = adapter.hooks("ses-1", "user-001", existing_hooks=existing, auth=AUTH)
 
         # Caller's own event survives untouched.
         assert merged["PreToolUse"] == [my_pretool]
@@ -685,17 +660,45 @@ class TestMultiSession:
         assert "UserPromptSubmit" not in existing
 
     @pytest.mark.asyncio
-    async def test_session_id_property_returns_last(self, mock_async_clients) -> None:
-        adapter = ClaudeAdapter(
-            agent_id="my-agent",
-            owner_id="user-001",
-            **CREDS,
-        )
+    async def test_fallback_is_the_owners_most_recent_write(self, mock_async_clients) -> None:
+        """session_id=None reads the owner's last-written session (re-writing an
+        older one moves it to the front), never another owner's and never a read."""
+        retrieval = mock_async_clients["retrieval"]
+        adapter = ClaudeAdapter(agent_id="my-agent")
+        assert not hasattr(adapter, "session_id")  # no adapter-wide "current" session
+        assert await adapter.get_context(auth=AUTH) is None  # nothing written yet
 
-        assert adapter.session_id is None
-        adapter.hooks("ses-a", "user-001")
-        adapter.hooks("ses-b", "user-001")
-        assert adapter.session_id == "ses-b"
+        await adapter.start_session("ses-a", auth=AUTH)
+        await adapter.start_session("ses-b", auth=AUTH)
+        await adapter.start_session("ses-a", auth=AUTH)
+        await adapter.start_session("ses-other", auth=ctx_auth("user-002"))
+        await adapter.get_context("ses-read-only", auth=AUTH)  # a read isn't a write
+
+        await adapter.get_context(auth=AUTH)
+        assert retrieval.get_context.call_args.args[0] == "ses-a"
+        await adapter.get_context(auth=ctx_auth("user-002"))
+        assert retrieval.get_context.call_args.args[0] == "ses-other"
+        assert await adapter.get_context(auth=ctx_auth("user-003")) is None
+        await adapter.close()
+
+    async def test_write_without_session_id_needs_a_prior_write(
+        self, mock_async_clients, tmp_path,
+    ) -> None:
+        adapter = ClaudeAdapter(agent_id="my-agent")
+        rec = Record(event_id="e1", session_id="ses-w", agent_id="my-agent",
+                     event_type="user_message", content="hi",
+                     timestamp=datetime.now(timezone.utc))
+        with pytest.raises(ValueError, match="session_id is required"):
+            await adapter.ingest(None, [rec], auth=AUTH)
+        await adapter.get_context("read-only", auth=AUTH)
+        with pytest.raises(ValueError, match="session_id is required"):
+            await adapter.ingest(None, [rec], auth=AUTH)  # reads don't count
+        await adapter.start_session("ses-w", auth=AUTH)
+        await adapter.ingest(None, [rec], auth=AUTH)
+        assert ("ses-w", "user-001") in {k[:2] for k in adapter._sessions}
+        with pytest.raises(ValueError, match="session_id is required"):
+            await adapter.ingest(None, [rec], auth=ctx_auth("user-002"))  # not B's
+        await adapter.close()
 
 
 # ─── Close ───────────────────────────────────────────────────────────────────
@@ -706,12 +709,10 @@ class TestClose:
         """close() is local cleanup only — no close_session to Beacon."""
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
-        await adapter.start_session("ses-1")
-        await adapter.start_session("ses-2")
+        await adapter.start_session("ses-1", auth=AUTH)
+        await adapter.start_session("ses-2", auth=AUTH)
 
         await adapter.close()
 
@@ -731,8 +732,6 @@ class TestIngestDirect:
 
         adapter = ClaudeAdapter(
             agent_id="agent-support",
-            owner_id="user-001",
-            **CREDS,
         )
 
         records = [Record(
@@ -746,7 +745,7 @@ class TestIngestDirect:
             timestamp=datetime.now(timezone.utc),
         )]
 
-        await adapter.ingest("ses-direct", records)
+        await adapter.ingest("ses-direct", records, auth=AUTH)
         await asyncio.sleep(0.05)
 
         mock_async_clients["ingestion"].create_conversation.assert_called_once()

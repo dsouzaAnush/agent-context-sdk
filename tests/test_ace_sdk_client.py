@@ -53,7 +53,7 @@ def _stop_wire_patches():
 def _auth_mock(
     *,
     user_id: str | None = "005OWNER",
-    default_owner_id: str | None = None,
+    xid: str | None = None,
     aid: str | None = "TestAgent",
     owner_type: str = "employee",
     spec: type | None = None,
@@ -61,7 +61,7 @@ def _auth_mock(
     auth = MagicMock(spec=spec) if spec else MagicMock()
     auth.get_token.return_value = ("tok", "https://tse.example.com")
     auth.user_id = user_id
-    auth.default_owner_id = default_owner_id
+    auth.xid = xid
     auth.aid = aid
     auth.default_owner_type = owner_type
     auth.attach = MagicMock()
@@ -715,7 +715,7 @@ def test_authenticate_requires_credentials() -> None:
 
 def test_authenticate_requires_owner() -> None:
     ace = AgentContextClient()
-    auth = _auth_mock(user_id=None, default_owner_id=None)
+    auth = _auth_mock(user_id=None)
     with (
         patch("agentic_context.ace_sdk_client.IngestionClient"),
         patch("agentic_context.ace_sdk_client.RetrievalClient"),
@@ -823,17 +823,28 @@ def test_authenticate_keeps_agent_id() -> None:
     assert out["agent_id"] == "FacadeAgent"
 
 
-def test_authenticate_falls_back_to_default_owner_id() -> None:
+def test_authenticate_xid_is_the_owner_and_owner_id_is_ignored() -> None:
     ace = AgentContextClient()
-    auth = _auth_mock(user_id=None, default_owner_id="005FALLBACK")
+    auth = _auth_mock(user_id=None, xid="003XID")
     with (
         patch("agentic_context.ace_sdk_client.IngestionClient"),
         patch("agentic_context.ace_sdk_client.RetrievalClient"),
     ):
-        out = ace.authenticate(auth=auth, agent_id="A1")
-    assert out["owner_id"] == "005FALLBACK"
+        out = ace.authenticate(auth=auth, agent_id="A1", owner_id="someone-else")
+    assert out["owner_id"] == "003XID"
     assert out["dataspace"] == "default"
     assert out["base_url"] == "https://tse.example.com"
+
+
+def test_authenticate_user_auth_owner_id_must_match() -> None:
+    with (
+        patch("agentic_context.ace_sdk_client.IngestionClient"),
+        patch("agentic_context.ace_sdk_client.RetrievalClient"),
+    ):
+        with pytest.raises(ValueError, match="doesn't match the signed-in user"):
+            AgentContextClient().authenticate(auth=_auth_mock(), agent_id="A1", owner_id="005OTHER")
+        out = AgentContextClient().authenticate(auth=_auth_mock(), agent_id="A1", owner_id="005OWNER")
+    assert out["owner_id"] == "005OWNER"
 
 
 def test_authenticate_refresh_token_path() -> None:
@@ -1221,7 +1232,7 @@ def test_start_conversation_rejects_real_fresh_user_auth_for_another_user() -> N
 def test_start_conversation_rejects_different_auth_kind() -> None:
     ace = AgentContextClient()
     _wire(ace, _auth_mock(spec=UserContextAuth))
-    other = _auth_mock(user_id=None, default_owner_id="003A", spec=ContextAuth)
+    other = _auth_mock(user_id=None, xid="003A", spec=ContextAuth)
     with pytest.raises(ValueError, match="auth type ContextAuth does not match"):
         ace.start_conversation(conversation_id="ses-1", auth=other)
 
@@ -1229,10 +1240,10 @@ def test_start_conversation_rejects_different_auth_kind() -> None:
 def test_start_conversation_rejects_context_auth_with_unset_vs_set_xid() -> None:
     """Unset on one side is a mismatch, not a skipped comparison."""
     ace = AgentContextClient()
-    bound = _auth_mock(user_id=None, default_owner_id="003A", spec=ContextAuth)
+    bound = _auth_mock(user_id=None, xid="003A", spec=ContextAuth)
     bound._xid = None
     _wire(ace, bound)
-    other = _auth_mock(user_id=None, default_owner_id="003A", spec=ContextAuth)
+    other = _auth_mock(user_id=None, xid="003A", spec=ContextAuth)
     other._xid = "003B"
     with pytest.raises(ValueError, match="auth xid '003B' does not match"):
         ace.start_conversation(conversation_id="ses-1", auth=other)
@@ -1240,10 +1251,10 @@ def test_start_conversation_rejects_context_auth_with_unset_vs_set_xid() -> None
 
 def test_start_conversation_accepts_equivalent_context_auth() -> None:
     ace = AgentContextClient()
-    bound = _auth_mock(user_id=None, default_owner_id="003A", spec=ContextAuth)
+    bound = _auth_mock(user_id=None, xid="003A", spec=ContextAuth)
     bound._subject, bound._xid = "svc@example.com", "003A"
     _wire(ace, bound)
-    other = _auth_mock(user_id=None, default_owner_id="003A", spec=ContextAuth)
+    other = _auth_mock(user_id=None, xid="003A", spec=ContextAuth)
     other._subject, other._xid = "svc@example.com", "003A"
     out = ace.start_conversation(conversation_id="ses-1", auth=other)
     assert out["conversation_id"] == "ses-1"
@@ -1263,10 +1274,10 @@ def test_start_conversation_compares_agent_with_resolved_agent_id() -> None:
 @pytest.mark.parametrize("attr", ["_xid", "_subject"])
 def test_start_conversation_rejects_context_auth_for_different_owner(attr: str) -> None:
     ace = AgentContextClient()
-    bound = _auth_mock(user_id=None, default_owner_id="003A")
+    bound = _auth_mock(user_id=None, xid="003A")
     setattr(bound, attr, "owner-a")
     _wire(ace, bound)
-    other = _auth_mock(user_id=None, default_owner_id="003A")
+    other = _auth_mock(user_id=None, xid="003A")
     setattr(other, attr, "owner-b")
     with pytest.raises(ValueError, match="'owner-b' does not match"):
         ace.start_conversation(conversation_id="ses-1", auth=other)
