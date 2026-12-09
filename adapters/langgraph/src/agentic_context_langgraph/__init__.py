@@ -30,6 +30,7 @@ unchanged — the tool is additive, not a replacement.
 from __future__ import annotations
 
 from agentic_context import CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_TIMEOUT_S
+from agentic_context import __version__ as __version__  # one version for the whole wheel
 
 from .adapter import LangGraphAdapter
 from .events import ErrorEvent, ToolEvent, TurnEvent
@@ -68,5 +69,3 @@ __all__ = [
     "make_context_node",
     "resolve_policy",
 ]
-
-__version__ = "0.7.0"

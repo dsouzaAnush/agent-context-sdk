@@ -12,8 +12,8 @@ One class, dual-mode (sync/async via use_async parameter).
 from __future__ import annotations
 
 from agentic_context import CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_TIMEOUT_S
+from agentic_context import __version__ as __version__  # one version for the whole wheel
 
 from .adapter import ClaudeAdapter
 
 __all__ = ["CONTEXT_PACK_INSTRUCTION", "CONTEXT_PACK_TIMEOUT_S", "ClaudeAdapter"]
-__version__ = "0.7.0"

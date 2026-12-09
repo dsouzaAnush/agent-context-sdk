@@ -2,27 +2,32 @@
 # All rights reserved.
 # For full license text, see the LICENSE.txt file
 
-# Build and publish agent-context-sdk to PyPI via OIDC trusted publishing.
-# No API tokens: PyPI trusts this exact repo + workflow file + environment.
+# Release agent-context-sdk to PyPI on every push to main.
 #
-#   TestPyPI dry run : Actions -> release -> Run workflow -> target=testpypi
-#   Real release     : push a tag matching the pyproject version, e.g. v0.7.0
+# Each push gets the next minor version (0.8.0, 0.9.0, 0.10.0, ...), computed
+# from the vX.Y.Z git tags by ci/version.py, stamped into the build only (never
+# committed), and recorded as a new tag. Re-running a workflow for an
+# already-tagged commit reuses its version, so a failed publish can simply be
+# re-run.
 #
-# PyPI side (one-time, per index): add a trusted publisher with
+#   Real release     : push to main
+#   TestPyPI dry run : Actions -> release -> Run workflow (no tag is pushed)
+#
+# Publishing uses OIDC trusted publishing — no API tokens. PyPI side (one-time,
+# per index): add a trusted publisher with
 #   owner=salesforce-misc  repo=agent-context-sdk  workflow=release.yml
 #   environment=pypi (pypi.org) / testpypi (test.pypi.org)
 name: release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      target:
-        description: "Index to publish to"
-        type: choice
-        options: [testpypi, pypi]
-        default: testpypi
+
+# One release at a time, in push order, so two pushes can't claim one version.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -30,8 +35,12 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the release tag
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # all tags, for ci/version.py
 
       - uses: actions/setup-python@v5
         with:
@@ -40,14 +49,12 @@ jobs:
       - name: Install build tooling
         run: python -m pip install --upgrade pip build twine
 
-      - name: Tag matches pyproject version
-        if: github.ref_type == 'tag'
+      - name: Compute and stamp version
         run: |
-          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match pyproject version ${version}" >&2
-            exit 1
-          fi
+          version=$(python ci/version.py next --bump minor)
+          echo "Release version: ${version}"
+          echo "RELEASE_VERSION=${version}" >> "$GITHUB_ENV"
+          python ci/version.py stamp "${version}"
 
       - name: Build sdist + wheel
         run: python -m build
@@ -60,9 +67,20 @@ jobs:
           name: dist
           path: dist/
 
+      - name: Tag release
+        if: github.event_name == 'push'
+        run: |
+          tag="v${RELEASE_VERSION}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "${tag} already tags this commit; not re-tagging"
+          else
+            git tag "${tag}" "${GITHUB_SHA}"
+            git push origin "${tag}"
+          fi
+
   publish-testpypi:
     needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
       name: testpypi
@@ -77,10 +95,11 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
 
   publish-pypi:
     needs: build
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -93,3 +112,5 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

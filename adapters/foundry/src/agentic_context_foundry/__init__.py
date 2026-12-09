@@ -8,6 +8,7 @@ from agentic_context import (
     CONTEXT_PACK_LIST_MARKER,
     CONTEXT_PACK_TIMEOUT_S,
 )
+from agentic_context import __version__ as __version__  # one version for the whole wheel
 
 from .adapter import FoundryAdapter
 
@@ -26,5 +27,3 @@ def __getattr__(name: str) -> object:
 
         return FoundryContextProvider
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-__version__ = "0.7.0"

@@ -16,6 +16,7 @@ to Beacon without adopting a new runtime.
 from __future__ import annotations
 
 from agentic_context import CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_TIMEOUT_S
+from agentic_context import __version__ as __version__  # one version for the whole wheel
 
 from .adapter import OpenAIAdapter
 
@@ -24,4 +25,3 @@ __all__ = [
     "CONTEXT_PACK_TIMEOUT_S",
     "OpenAIAdapter",
 ]
-__version__ = "0.7.0"
