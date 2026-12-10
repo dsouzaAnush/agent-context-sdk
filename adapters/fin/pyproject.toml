@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentic-context-fin"
+version = "0.7.0"
+description = "Intercom Fin adapter for agent-context-sdk."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Salesforce Public Code License (see the root LICENSE.txt)" }
+authors = [{ name = "Agentic Context Maintainers" }]
+keywords = ["agents", "memory", "ingestion"]
+# Not published. The root `agent-context-sdk` wheel is the sole distribution and
+# vendors this adapter. Retained for local `pip install -e` dev/test only;
+# the classifier makes twine refuse an upload.
+classifiers = ["Private :: Do Not Upload"]
+dependencies = [
+    "agent-context-sdk>=0.7.0",
+]
+
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentic_context_fin"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Shared adapter contract tests (repo-root, never packaged).
+pythonpath = ["../../contract_tests"]
+addopts = "-ra --strict-markers"
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

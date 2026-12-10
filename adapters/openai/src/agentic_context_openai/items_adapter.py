@@ -174,6 +174,28 @@ class ItemsAdapterBase:
                           auth: PerCallAuth | None = None) -> dict[str, Any] | None:
         return await self._beacon.get_session(session_id, owner_id=owner_id, auth=auth)
 
+    async def get_context_pack(
+        self,
+        session_id: str,
+        context_pack: str,
+        *,
+        params: dict[str, Any] | None = None,
+        owner_id: str | None = None,
+        context_pack_version: int | None = None,
+        auth: PerCallAuth | None = None,
+    ) -> dict[str, Any]:
+        """Read one named context pack for this user's conversation (preview).
+
+        The owner comes from ``auth`` (as in :meth:`push`), never from a
+        model or a caller's request body; bind identity ``params`` from your
+        verified user, too. Beacon errors raise.
+        """
+        sid, owner, conn = await self._beacon._resolve(session_id, owner_id, auth, fallback=False)
+        return await conn.retrieval.get_context_pack(
+            sid or session_id, owner, self.agent_id, context_pack,
+            params=params, owner_type=conn.owner_type, context_pack_version=context_pack_version,
+        )
+
     async def list_sessions(self, owner_id: str | None = None, *,
                             auth: PerCallAuth | None = None) -> list[dict[str, Any]]:
         return await self._beacon.list_sessions(owner_id, auth=auth)

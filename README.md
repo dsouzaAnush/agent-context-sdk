@@ -13,7 +13,8 @@ Context Service (Beacon). It does two things:
 
 It ships with adapters for **LangGraph**, the **Claude Agent SDK**,
 **Google ADK**, the **OpenAI Agents SDK**, **Microsoft Foundry**,
-**Microsoft Semantic Kernel**, **Pydantic AI** and **Amazon Bedrock Agents**,
+**Microsoft Semantic Kernel**, **Pydantic AI**, **Amazon Bedrock Agents**,
+**Agentforce**, **Heroku Managed Inference and Agents** and **Intercom Fin**,
 all in one package.
 
 ## Install
@@ -71,6 +72,7 @@ other adapters follow the same pattern:
 from agentic_context import (
     ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter, OpenAIAdapter,
     PydanticAIAdapter, SemanticKernelAdapter, BedrockAgentsAdapter,
+    AgentforceAdapter, HerokuAdapter, FinAdapter,
 )
 ```
 
@@ -127,8 +129,8 @@ is not sent to the service, so re-sending a turn writes duplicate entries.
 ```bash
 pip install -e ".[dev]"     # SDK plus the framework SDKs the adapter tests need
 pytest                      # core tests
-pytest adapters/<fw>/tests  # one adapter's tests (adk, bedrock_agents, claude, foundry,
-                            #   langgraph, openai, pydantic_ai)
+pytest adapters/<fw>/tests  # one adapter's tests (adk, agentforce, bedrock_agents, claude,
+                            #   fin, foundry, heroku, langgraph, openai, pydantic_ai)
 # Semantic Kernel conflicts with the dev pins, so its suite has its own env:
 UV_PROJECT_ENVIRONMENT=.venv-sk uv sync --group semantic-kernel
 cd adapters/semantic_kernel && ../../.venv-sk/bin/python -m pytest tests

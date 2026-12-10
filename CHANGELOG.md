@@ -26,6 +26,23 @@ follows [Semantic Versioning](https://semver.org/).
   `agentic_context_openai.items_adapter.ItemsAdapterBase`, and label the
   agent participant `SemanticKernel` / `PydanticAI` / `BedrockAgents`.
 
+### Added — Agentforce, Heroku and Fin adapters
+- **`AgentforceAdapter`**: `send()` runs a turn through the Agentforce Agent
+  API, opening the session with the conversation's context in the agent's
+  `customer_context` variable, and posts the user's message and the agent's
+  replies. `end()` closes the Agent API session. Agent API tokens are per call.
+- **`HerokuAdapter`** (Heroku Managed Inference and Agents): `run()` streams
+  `/v1/agents/heroku` (Heroku-run `heroku_tool` and `mcp` tools) with context
+  in the system message; `chat()` runs `/v1/chat/completions` with a local
+  tool loop that answers `recall_customer_context` and your tool handlers.
+  Each turn is posted with its tool calls and results.
+- **`FinAdapter`** (Intercom Fin): `context()` answers Fin's data connector
+  (memory, or a named context pack); `verify_signature()`,
+  `fetch_conversation()` and `push_conversation()` handle Intercom's webhook,
+  posting each customer and Fin message once and never internal notes.
+- `ItemsAdapterBase.get_context_pack()` reads a named pack with the owner
+  bound from `auth`.
+
 ### Changed — one adapter, per-call auth for every user (breaking)
 - **No credentials on any adapter constructor.** Claude, OpenAI, LangGraph,
   Foundry and Google ADK are built from agent settings only, e.g.

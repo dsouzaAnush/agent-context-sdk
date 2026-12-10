@@ -112,6 +112,9 @@ packages = [
     "adapters/pydantic_ai/src/agentic_context_pydantic_ai",
     "adapters/semantic_kernel/src/agentic_context_semantic_kernel",
     "adapters/bedrock_agents/src/agentic_context_bedrock_agents",
+    "adapters/agentforce/src/agentic_context_agentforce",
+    "adapters/heroku/src/agentic_context_heroku",
+    "adapters/fin/src/agentic_context_fin",
 ]
 # Hatchling includes non-.py files under `packages` by default. Force-include
 # keeps the host lifecycle & mid-turn tools skill in the wheel if future exclude rules tighten,
@@ -138,6 +141,9 @@ only-include = [
     "adapters/pydantic_ai/src/agentic_context_pydantic_ai",
     "adapters/semantic_kernel/src/agentic_context_semantic_kernel",
     "adapters/bedrock_agents/src/agentic_context_bedrock_agents",
+    "adapters/agentforce/src/agentic_context_agentforce",
+    "adapters/heroku/src/agentic_context_heroku",
+    "adapters/fin/src/agentic_context_fin",
     "tests",
     "README.md",
     "LICENSE.txt",

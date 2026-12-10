@@ -24,7 +24,8 @@ Preview (exported, not yet semver-committed):
 
 Unified adapter façade (lazily loaded):
     ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter,
-    OpenAIAdapter, PydanticAIAdapter, SemanticKernelAdapter, BedrockAgentsAdapter.
+    OpenAIAdapter, PydanticAIAdapter, SemanticKernelAdapter, BedrockAgentsAdapter,
+    AgentforceAdapter, HerokuAdapter, FinAdapter.
 
 The five framework adapters are re-exported here so a single
 ``from agentic_context import ClaudeAdapter`` works even though each adapter
@@ -87,9 +88,12 @@ if TYPE_CHECKING:
     # Import-time only for type checkers/IDEs; never executed at runtime, so it
     # neither triggers the circular import nor requires the framework SDKs.
     from agentic_context_adk import GoogleAdkAdapter
+    from agentic_context_agentforce import AgentforceAdapter
     from agentic_context_bedrock_agents import BedrockAgentsAdapter
     from agentic_context_claude import ClaudeAdapter
+    from agentic_context_fin import FinAdapter
     from agentic_context_foundry import FoundryAdapter
+    from agentic_context_heroku import HerokuAdapter
     from agentic_context_langgraph import LangGraphAdapter
     from agentic_context_openai import OpenAIAdapter
     from agentic_context_pydantic_ai import PydanticAIAdapter
@@ -105,6 +109,9 @@ _LAZY_ADAPTERS = {
     "PydanticAIAdapter": ("agentic_context_pydantic_ai", "PydanticAIAdapter"),
     "SemanticKernelAdapter": ("agentic_context_semantic_kernel", "SemanticKernelAdapter"),
     "BedrockAgentsAdapter": ("agentic_context_bedrock_agents", "BedrockAgentsAdapter"),
+    "AgentforceAdapter": ("agentic_context_agentforce", "AgentforceAdapter"),
+    "HerokuAdapter": ("agentic_context_heroku", "HerokuAdapter"),
+    "FinAdapter": ("agentic_context_fin", "FinAdapter"),
 }
 
 # adapter attribute name -> the pip install command for its framework SDK.
@@ -122,6 +129,10 @@ _ADAPTER_SDK_INSTALL = {
     "SemanticKernelAdapter": "pip install semantic-kernel",
     # Bedrock Agents is reached through the boto3 client you pass in.
     "BedrockAgentsAdapter": "pip install boto3",
+    # Agentforce, Heroku and Fin are reached over HTTP with httpx (a core dependency).
+    "AgentforceAdapter": "pip install httpx",
+    "HerokuAdapter": "pip install httpx",
+    "FinAdapter": "pip install httpx",
 }
 
 
@@ -233,6 +244,9 @@ __all__ = [
     "PydanticAIAdapter",
     "SemanticKernelAdapter",
     "BedrockAgentsAdapter",
+    "AgentforceAdapter",
+    "HerokuAdapter",
+    "FinAdapter",
 ]
 
 __version__ = "0.7.0"

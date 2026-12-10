@@ -34,6 +34,7 @@ def test_dir_lists_every_adapter() -> None:
     for name in (
         "ClaudeAdapter", "GoogleAdkAdapter", "LangGraphAdapter", "FoundryAdapter", "OpenAIAdapter",
         "PydanticAIAdapter", "SemanticKernelAdapter", "BedrockAgentsAdapter",
+        "AgentforceAdapter", "HerokuAdapter", "FinAdapter",
     ):
         assert name in listed
 

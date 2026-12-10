@@ -16,6 +16,9 @@ One subpackage per agent framework. Each adapter:
 | `agentic_context_semantic_kernel` | Microsoft Semantic Kernel | SemanticKernelAdapter |
 | `agentic_context_pydantic_ai` | Pydantic AI | PydanticAIAdapter |
 | `agentic_context_bedrock_agents` | Amazon Bedrock Agents | BedrockAgentsAdapter |
+| `agentic_context_agentforce` | Agentforce (Agent API) | AgentforceAdapter |
+| `agentic_context_heroku` | Heroku Managed Inference and Agents | HerokuAdapter |
+| `agentic_context_fin` | Intercom Fin | FinAdapter |
 
 An adapter whose transcript fits Responses API items (user and assistant
 text, reasoning, tool calls and results) can subclass
