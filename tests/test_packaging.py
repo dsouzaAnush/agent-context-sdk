@@ -37,7 +37,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# The six import packages that MUST be present at the wheel root.
+# The import packages that MUST be present at the wheel root.
 EXPECTED_PACKAGES = {
     "agentic_context",
     "agentic_context_langgraph",
@@ -45,11 +45,17 @@ EXPECTED_PACKAGES = {
     "agentic_context_claude",
     "agentic_context_foundry",
     "agentic_context_openai",
+    "agentic_context_pydantic_ai",
+    "agentic_context_semantic_kernel",
+    "agentic_context_bedrock_agents",
 }
 
 # Framework extras that must NOT be advertised: the framework SDKs are neither
 # core deps nor opt-in extras — a single `pip install agent-context-sdk` is it.
-FORBIDDEN_EXTRAS = {"langgraph", "adk", "claude", "foundry", "openai", "all"}
+FORBIDDEN_EXTRAS = {
+    "langgraph", "adk", "claude", "foundry", "openai",
+    "pydantic-ai", "semantic-kernel", "bedrock-agents", "all",
+}
 
 # The framework SDK distributions that must NOT appear as runtime dependencies.
 FRAMEWORK_SDKS = (
@@ -59,6 +65,10 @@ FRAMEWORK_SDKS = (
     "claude-agent-sdk",
     "agent-framework-foundry",
     "openai-agents",
+    "pydantic-ai",
+    "pydantic-ai-slim",
+    "semantic-kernel",
+    "boto3",
 )
 
 
@@ -265,16 +275,25 @@ FORBIDDEN_SDIST_SUBSTRINGS = (
     "/adapters/langgraph/tests/",
     "/adapters/foundry/tests/",
     "/adapters/openai/tests/",
+    "/adapters/pydantic_ai/tests/",
+    "/adapters/semantic_kernel/tests/",
+    "/adapters/bedrock_agents/tests/",
     "/adapters/adk/pyproject.toml",
     "/adapters/claude/pyproject.toml",
     "/adapters/langgraph/pyproject.toml",
     "/adapters/foundry/pyproject.toml",
     "/adapters/openai/pyproject.toml",
+    "/adapters/pydantic_ai/pyproject.toml",
+    "/adapters/semantic_kernel/pyproject.toml",
+    "/adapters/bedrock_agents/pyproject.toml",
     "/adapters/adk/README.md",
     "/adapters/claude/README.md",
     "/adapters/langgraph/README.md",
     "/adapters/foundry/README.md",
     "/adapters/openai/README.md",
+    "/adapters/pydantic_ai/README.md",
+    "/adapters/semantic_kernel/README.md",
+    "/adapters/bedrock_agents/README.md",
     "/adapters/README.md",
     # Dev-only smoke suite; never part of the published sdist.
     "/smoke/",
@@ -290,6 +309,9 @@ EXPECTED_SDIST_SUBSTRINGS = (
     "/adapters/langgraph/src/agentic_context_langgraph/__init__.py",
     "/adapters/foundry/src/agentic_context_foundry/__init__.py",
     "/adapters/openai/src/agentic_context_openai/__init__.py",
+    "/adapters/pydantic_ai/src/agentic_context_pydantic_ai/__init__.py",
+    "/adapters/semantic_kernel/src/agentic_context_semantic_kernel/__init__.py",
+    "/adapters/bedrock_agents/src/agentic_context_bedrock_agents/__init__.py",
     "/tests/",
     "/README.md",
     "/pyproject.toml",

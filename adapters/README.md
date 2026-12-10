@@ -6,14 +6,22 @@ One subpackage per agent framework. Each adapter:
 - Imports the framework's own SDK as its only other heavy dep.
 - Is published as its own optional install — users who only need LangGraph don't pull in `anthropic`, etc.
 
-Planned adapters:
-
-| Subpackage | Framework | Status |
+| Subpackage | Framework | Class |
 |---|---|---|
-| `agentic_context_langgraph` | LangGraph | planned |
-| `agentic_context_claude` | Claude Agent SDK | planned |
-| `agentic_context_adk` | Google ADK | planned |
+| `agentic_context_langgraph` | LangGraph | LangGraphAdapter |
+| `agentic_context_claude` | Claude Agent SDK | ClaudeAdapter |
+| `agentic_context_adk` | Google ADK | GoogleAdkAdapter |
 | `agentic_context_foundry` | Microsoft Agent Framework | FoundryAdapter |
+| `agentic_context_openai` | OpenAI Agents SDK | OpenAIAdapter |
+| `agentic_context_semantic_kernel` | Microsoft Semantic Kernel | SemanticKernelAdapter |
+| `agentic_context_pydantic_ai` | Pydantic AI | PydanticAIAdapter |
+| `agentic_context_bedrock_agents` | Amazon Bedrock Agents | BedrockAgentsAdapter |
+
+An adapter whose transcript fits Responses API items (user and assistant
+text, reasoning, tool calls and results) can subclass
+`agentic_context_openai.items_adapter.ItemsAdapterBase`: it converts the
+framework's objects to items and inherits per-call auth, owner checks,
+lifecycle and record mapping from `OpenAIAdapter`.
 
 ## Contract
 

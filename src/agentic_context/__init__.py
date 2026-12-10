@@ -24,7 +24,7 @@ Preview (exported, not yet semver-committed):
 
 Unified adapter façade (lazily loaded):
     ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter,
-    OpenAIAdapter.
+    OpenAIAdapter, PydanticAIAdapter, SemanticKernelAdapter, BedrockAgentsAdapter.
 
 The five framework adapters are re-exported here so a single
 ``from agentic_context import ClaudeAdapter`` works even though each adapter
@@ -87,10 +87,13 @@ if TYPE_CHECKING:
     # Import-time only for type checkers/IDEs; never executed at runtime, so it
     # neither triggers the circular import nor requires the framework SDKs.
     from agentic_context_adk import GoogleAdkAdapter
+    from agentic_context_bedrock_agents import BedrockAgentsAdapter
     from agentic_context_claude import ClaudeAdapter
     from agentic_context_foundry import FoundryAdapter
     from agentic_context_langgraph import LangGraphAdapter
     from agentic_context_openai import OpenAIAdapter
+    from agentic_context_pydantic_ai import PydanticAIAdapter
+    from agentic_context_semantic_kernel import SemanticKernelAdapter
 
 # name exposed on `agentic_context` -> (module to import, attribute in it)
 _LAZY_ADAPTERS = {
@@ -99,6 +102,9 @@ _LAZY_ADAPTERS = {
     "LangGraphAdapter": ("agentic_context_langgraph", "LangGraphAdapter"),
     "FoundryAdapter": ("agentic_context_foundry", "FoundryAdapter"),
     "OpenAIAdapter": ("agentic_context_openai", "OpenAIAdapter"),
+    "PydanticAIAdapter": ("agentic_context_pydantic_ai", "PydanticAIAdapter"),
+    "SemanticKernelAdapter": ("agentic_context_semantic_kernel", "SemanticKernelAdapter"),
+    "BedrockAgentsAdapter": ("agentic_context_bedrock_agents", "BedrockAgentsAdapter"),
 }
 
 # adapter attribute name -> the pip install command for its framework SDK.
@@ -112,6 +118,10 @@ _ADAPTER_SDK_INSTALL = {
     "LangGraphAdapter": "pip install langgraph langchain-core",
     "FoundryAdapter": "pip install agent-framework-foundry",
     "OpenAIAdapter": "pip install openai-agents",
+    "PydanticAIAdapter": "pip install pydantic-ai-slim",
+    "SemanticKernelAdapter": "pip install semantic-kernel",
+    # Bedrock Agents is reached through the boto3 client you pass in.
+    "BedrockAgentsAdapter": "pip install boto3",
 }
 
 
@@ -220,6 +230,9 @@ __all__ = [
     "LangGraphAdapter",
     "FoundryAdapter",
     "OpenAIAdapter",
+    "PydanticAIAdapter",
+    "SemanticKernelAdapter",
+    "BedrockAgentsAdapter",
 ]
 
 __version__ = "0.7.0"

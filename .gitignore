@@ -9,6 +9,7 @@ dist/
 # Virtualenvs
 .venv/
 .venv-test/
+.venv-sk/
 venv/
 env/
 

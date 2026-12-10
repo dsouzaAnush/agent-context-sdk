@@ -65,7 +65,28 @@ dev = [
     # on_llm_end, which run_hooks() needs.
     "openai-agents>=0.3",
     "agent-framework-foundry>=1.14.1",
+    # pydantic-ai needs Python 3.11+.
+    "pydantic-ai-slim>=2.80; python_version >= '3.11'",
+    "boto3>=1.40",
 ]
+
+# Semantic Kernel pins azure-ai-projects 1.x and mcp 1.x, which conflict with
+# agent-framework-foundry and claude-agent-sdk in `dev`. Its adapter suite runs
+# in its own environment:
+#   uv sync --group semantic-kernel
+#   cd adapters/semantic_kernel && ../../.venv/bin/python -m pytest tests
+[dependency-groups]
+semantic-kernel = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "respx>=0.21",
+    "httpx>=0.27",
+    "openai-agents>=0.3",
+    "semantic-kernel>=1.48; python_version >= '3.11'",
+]
+
+[tool.uv]
+conflicts = [[{ extra = "dev" }, { group = "semantic-kernel" }]]
 
 [project.urls]
 Homepage = "https://github.com/salesforce-misc/agent-context-sdk"
@@ -73,7 +94,7 @@ Repository = "https://github.com/salesforce-misc/agent-context-sdk"
 Issues = "https://github.com/salesforce-misc/agent-context-sdk/issues"
 Changelog = "https://github.com/salesforce-misc/agent-context-sdk/blob/main/CHANGELOG.md"
 
-# The single wheel carries the core package plus all four framework adapters.
+# The single wheel carries the core package plus every framework adapter.
 # hatchling maps each `packages` entry to the wheel root by stripping the parent
 # path prefix, so each out-of-src leaf directory lands at its own top-level
 # import name (adapters/langgraph/src/agentic_context_langgraph ->
@@ -88,6 +109,9 @@ packages = [
     "adapters/claude/src/agentic_context_claude",
     "adapters/foundry/src/agentic_context_foundry",
     "adapters/openai/src/agentic_context_openai",
+    "adapters/pydantic_ai/src/agentic_context_pydantic_ai",
+    "adapters/semantic_kernel/src/agentic_context_semantic_kernel",
+    "adapters/bedrock_agents/src/agentic_context_bedrock_agents",
 ]
 # Hatchling includes non-.py files under `packages` by default. Force-include
 # keeps the host lifecycle & mid-turn tools skill in the wheel if future exclude rules tighten,
@@ -111,6 +135,9 @@ only-include = [
     "adapters/claude/src/agentic_context_claude",
     "adapters/foundry/src/agentic_context_foundry",
     "adapters/openai/src/agentic_context_openai",
+    "adapters/pydantic_ai/src/agentic_context_pydantic_ai",
+    "adapters/semantic_kernel/src/agentic_context_semantic_kernel",
+    "adapters/bedrock_agents/src/agentic_context_bedrock_agents",
     "tests",
     "README.md",
     "LICENSE.txt",

@@ -9,20 +9,22 @@ Give your agent cross-session context in one screen. Deep reference lives in
 pip install agent-context-sdk
 ```
 
-That's the whole install. All five adapters ship inside this one distribution.
+That's the whole install. All eight adapters ship inside this one distribution.
 The agent-framework SDKs themselves (`claude-agent-sdk`, `google-adk`,
-`langgraph`/`langchain-core`, `agent-framework-foundry`, `openai-agents`) are
+`langgraph`/`langchain-core`, `agent-framework-foundry`, `openai-agents`,
+`pydantic-ai-slim`, `semantic-kernel`, `boto3`) are
 **not** bundled — you're expected to already have the one your agent runs on.
 If you don't, install it directly, e.g. `pip install claude-agent-sdk`.
 Requires Python 3.10+.
 
 The distribution is `agent-context-sdk`; the import package is `agentic_context`.
 Every adapter is re-exported from the top-level package, so one import line
-reaches all five:
+reaches all eight:
 
 ```python
 from agentic_context import (
     ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter, OpenAIAdapter,
+    PydanticAIAdapter, SemanticKernelAdapter, BedrockAgentsAdapter,
 )
 ```
 
@@ -32,8 +34,11 @@ missing, the adapter tells you exactly which package to install. Per-package
 imports work too if you prefer them — `from agentic_context_claude import
 ClaudeAdapter`, `from agentic_context_adk import GoogleAdkAdapter`,
 `from agentic_context_langgraph import LangGraphAdapter`,
-`from agentic_context_foundry import FoundryAdapter`, and
-`from agentic_context_openai import OpenAIAdapter`.
+`from agentic_context_foundry import FoundryAdapter`,
+`from agentic_context_openai import OpenAIAdapter`,
+`from agentic_context_pydantic_ai import PydanticAIAdapter`,
+`from agentic_context_semantic_kernel import SemanticKernelAdapter`, and
+`from agentic_context_bedrock_agents import BedrockAgentsAdapter`.
 
 ## Credentials
 
@@ -253,6 +258,90 @@ stream is consumed. `default_tools()` adds
 > (adapter, dynamic), merged by the SDK at turn time. OpenAI has no second
 > slot, so whatever emits `instructions` emits the whole thing — the adapter
 > needs `base` to produce `f"{base}\n\n{pack_list_block}"`.
+
+### Pydantic AI
+
+```python
+from pydantic_ai import Agent  # your existing Pydantic AI code
+from agentic_context import PydanticAIAdapter  # Agentic Context SDK
+
+adapter = PydanticAIAdapter(agent_id=your_agent_id)  # one, shared by every user
+agent = Agent("<model>", instructions=MY_PROMPT)
+
+result = await agent.run(
+    user_input,
+    message_history=history,
+    capabilities=[adapter.capability(session_id, auth=user_auth)],
+)
+```
+
+The capability adds `recall_customer_context`, adds the conversation's FAST
+context to the instructions (read once per `session_id`; `context_mode="manual"`
+turns that off), and posts the run's new messages when it finishes: the user
+prompt, thinking, tool calls and results, and the answer (a structured output
+is the answer). Works with `run`, `run_stream` and `iter`. To post messages
+yourself, `await adapter.push(session_id, result.new_messages(), auth=user_auth)`;
+stored histories (`ModelMessagesTypeAdapter` JSON) map the same way. Needs
+Python 3.11+.
+
+### Microsoft Semantic Kernel
+
+```python
+from semantic_kernel.agents import ChatCompletionAgent  # your existing SK code
+from agentic_context import SemanticKernelAdapter  # Agentic Context SDK
+
+adapter = SemanticKernelAdapter(agent_id=your_agent_id)  # one, shared by every user
+
+response = await adapter.run(
+    agent, user_input, session_id=session_id, thread=thread, auth=user_auth,
+)
+thread = response.thread
+```
+
+`run()` invokes a copy of the agent whose kernel has the `agent_context` plugin
+(`recall_customer_context`) and whose instructions carry the context; your
+agent and kernel are not changed. Each function call and result is collected
+through `on_intermediate_message` (yours still runs) and the turn goes out in
+one POST. Kernel-only apps add `adapter.plugin(session_id, auth=user_auth)` to
+their kernel and call `adapter.push_chat_history(session_id, history,
+start=..., auth=user_auth)` after each turn.
+
+### Amazon Bedrock Agents
+
+Add the recall tool to your Bedrock agent once, as a `RETURN_CONTROL` action
+group (no Lambda), then prepare the agent:
+
+```python
+import boto3
+from agentic_context import BedrockAgentsAdapter
+
+boto3.client("bedrock-agent").create_agent_action_group(
+    agentId=BEDROCK_AGENT_ID, agentVersion="DRAFT", **BedrockAgentsAdapter.action_group(),
+)
+```
+
+Then run each turn through the adapter:
+
+```python
+adapter = BedrockAgentsAdapter(
+    your_agent_id,  # one, shared by every user
+    client=boto3.client("bedrock-agent-runtime"),
+    bedrock_agent_id=BEDROCK_AGENT_ID,
+    bedrock_agent_alias_id=BEDROCK_ALIAS_ID,
+)
+turn = await adapter.invoke(user_input, session_id=session_id, auth=user_auth)
+print(turn.text)
+```
+
+`invoke()` passes the context as the `agent_context` prompt session attribute,
+answers `recall_customer_context` in your process, and posts the turn with its
+traces: rationale, reasoning, action group, knowledge base, code interpreter
+and collaborator calls with their results. When the agent calls one of your own
+`RETURN_CONTROL` action groups, `turn.return_control` is set; answer with
+`adapter.invoke(None, session_id=..., return_control_results=[...],
+invocation_id=turn.return_control["invocationId"], auth=user_auth)`.
+For AgentCore-hosted agents, use the adapter of the framework you host there
+(Strands has none yet).
 
 ## Context packs (preview)
 

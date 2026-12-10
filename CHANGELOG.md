@@ -5,6 +5,27 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — Semantic Kernel, Pydantic AI and Bedrock Agents adapters
+- **`SemanticKernelAdapter`** (Microsoft Semantic Kernel): `run(agent, ...)`
+  invokes a copy of any SK agent with the `agent_context` plugin
+  (`recall_customer_context`) and seeded instructions, and posts the turn with
+  its function calls and results. Kernel-only apps use `plugin()` and
+  `push_chat_history()`.
+- **`PydanticAIAdapter`**: `capability(session_id, auth=...)` is a Pydantic AI
+  capability that adds the recall tool and context and posts each run's new
+  messages (thinking, tool calls, structured output) when it finishes.
+  Python 3.11+.
+- **`BedrockAgentsAdapter`** (Amazon Bedrock Agents): `invoke()` wraps
+  `InvokeAgent` with traces, answers `recall_customer_context` as a
+  `RETURN_CONTROL` action group (`action_group()` gives the setup request),
+  passes context as a prompt session attribute, and posts rationale,
+  reasoning, action group, knowledge base, code interpreter and collaborator
+  traces.
+- All three take per-call `auth=` and pass the shared adapter contract. They
+  share the OpenAI adapter's Beacon path through
+  `agentic_context_openai.items_adapter.ItemsAdapterBase`, and label the
+  agent participant `SemanticKernel` / `PydanticAI` / `BedrockAgents`.
+
 ### Changed — one adapter, per-call auth for every user (breaking)
 - **No credentials on any adapter constructor.** Claude, OpenAI, LangGraph,
   Foundry and Google ADK are built from agent settings only, e.g.

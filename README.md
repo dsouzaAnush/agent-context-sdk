@@ -12,8 +12,9 @@ Context Service (Beacon). It does two things:
   context packs).
 
 It ships with adapters for **LangGraph**, the **Claude Agent SDK**,
-**Google ADK**, the **OpenAI Agents SDK** and **Microsoft Foundry**, all in
-one package.
+**Google ADK**, the **OpenAI Agents SDK**, **Microsoft Foundry**,
+**Microsoft Semantic Kernel**, **Pydantic AI** and **Amazon Bedrock Agents**,
+all in one package.
 
 ## Install
 
@@ -21,9 +22,9 @@ one package.
 pip install agent-context-sdk
 ```
 
-Requires Python 3.10+. All five adapters are included. The framework SDKs
+Requires Python 3.10+. All eight adapters are included. The framework SDKs
 themselves (`langgraph`, `claude-agent-sdk`, `google-adk`, `openai-agents`,
-`agent-framework-foundry`) are **not** bundled — you already run the one your
+`agent-framework-foundry`, `semantic-kernel`, `pydantic-ai-slim`, `boto3`) are **not** bundled — you already run the one your
 agent uses. If it's missing, the adapter tells you exactly which package to
 install.
 
@@ -69,6 +70,7 @@ other adapters follow the same pattern:
 ```python
 from agentic_context import (
     ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter, OpenAIAdapter,
+    PydanticAIAdapter, SemanticKernelAdapter, BedrockAgentsAdapter,
 )
 ```
 
@@ -87,7 +89,7 @@ tools (`ace_get_context`, `ace_get_context_pack`) via `tool_specs()` /
 
 | Guide | What's in it |
 |---|---|
-| [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md) | Credentials and per-framework wiring for all five adapters |
+| [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md) | Credentials and per-framework wiring for every adapter |
 | [Developer guide](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/DEVELOPER_GUIDE.md) | Full per-adapter guide: prerequisites, constructors, troubleshooting |
 | [Advanced](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/ADVANCED.md) | Backend-hosted login, token storage, service accounts, per-call auth rules |
 | [AgentContextClient](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/AGENT_CONTEXT_CLIENT.md) | Adapter-free client for custom agent loops (preview) |
@@ -125,7 +127,11 @@ is not sent to the service, so re-sending a turn writes duplicate entries.
 ```bash
 pip install -e ".[dev]"     # SDK plus the framework SDKs the adapter tests need
 pytest                      # core tests
-pytest adapters/<fw>/tests  # one adapter's tests (adk, claude, foundry, langgraph, openai)
+pytest adapters/<fw>/tests  # one adapter's tests (adk, bedrock_agents, claude, foundry,
+                            #   langgraph, openai, pydantic_ai)
+# Semantic Kernel conflicts with the dev pins, so its suite has its own env:
+UV_PROJECT_ENVIRONMENT=.venv-sk uv sync --group semantic-kernel
+cd adapters/semantic_kernel && ../../.venv-sk/bin/python -m pytest tests
 ruff check src tests        # lint
 mypy src/agentic_context    # type-check
 ```
