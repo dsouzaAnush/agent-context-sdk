@@ -197,7 +197,8 @@ class HerokuAdapter(ItemsAdapterBase):
     Args:
         agent_id: The Agent Memory registered agent id.
         inference_url / inference_key / model: Default to the add-on's
-            ``INFERENCE_URL``, ``INFERENCE_KEY`` and ``INFERENCE_MODEL_ID``.
+            ``INFERENCE_URL`` and ``INFERENCE_KEY``, and to
+            ``INFERENCE_MODEL_ID`` (set it to the attached model).
         client: An ``httpx.AsyncClient`` (the adapter makes one if omitted
             and closes only its own).
 

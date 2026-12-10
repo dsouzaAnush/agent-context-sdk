@@ -139,8 +139,12 @@ def items_from_conversation(
     part ids; internal notes, events and empty parts are skipped."""
     agents = FIN_AUTHORS | (TEAMMATE_AUTHORS if include_teammates else frozenset())
     items: list[dict[str, Any]] = []
-    last = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    for part in conversation_parts(conversation):
+    parts = list(conversation_parts(conversation))
+    # A part without created_at takes the time of the part before it; the
+    # first such part starts at the conversation's earliest known time (or now).
+    known = [w for w in (_when(part.get("created_at")) for part in parts) if w]
+    last = (min(known) if known else datetime.now(timezone.utc)) - timedelta(microseconds=1)
+    for part in parts:
         if part.get("part_type") not in MESSAGE_PARTS:
             continue
         text = plain_text(part.get("body"))

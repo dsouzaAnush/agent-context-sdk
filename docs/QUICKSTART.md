@@ -376,8 +376,9 @@ Salesforce, so there is no client-side recall tool.
 
 ### Heroku Managed Inference and Agents
 
-The adapter reads the add-on's `INFERENCE_URL`, `INFERENCE_KEY` and
-`INFERENCE_MODEL_ID`. `run()` calls `/v1/agents/heroku`, where Heroku runs
+The adapter reads the add-on's `INFERENCE_URL` and `INFERENCE_KEY`, and the
+model from `INFERENCE_MODEL_ID` (set it to the model you attached, such as
+`claude-4-5-haiku`, or pass `model=`). `run()` calls `/v1/agents/heroku`, where Heroku runs
 the agent loop and its `heroku_tool` and `mcp` tools:
 
 ```python

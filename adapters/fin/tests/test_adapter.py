@@ -186,3 +186,15 @@ def test_items_are_ordered_and_text_is_plain() -> None:
     items = items_from_conversation(conversation(part("p1", "bot", "Same second", 1765360000)))
     assert [i["id"] for i in items] == ["source-215467", "p1"]
     assert items[0]["timestamp"] < items[1]["timestamp"]
+
+
+def test_parts_without_created_at_are_not_dated_1970() -> None:
+    convo = conversation(part("p1", "bot", "Shipped.", 1765360010))
+    del convo["created_at"]
+    items = items_from_conversation(convo)
+    assert [i["content"] for i in items] == ["Where is my order?", "Shipped."]
+    assert items[0]["timestamp"] < items[1]["timestamp"]
+    assert not items[0]["timestamp"].startswith("1970")
+    bare = conversation()
+    del bare["created_at"]
+    assert not items_from_conversation(bare)[0]["timestamp"].startswith("1970")
