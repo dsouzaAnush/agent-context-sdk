@@ -40,6 +40,8 @@ follows [Semantic Versioning](https://semver.org/).
   (memory, or a named context pack); `verify_signature()`,
   `fetch_conversation()` and `push_conversation()` handle Intercom's webhook,
   posting each customer and Fin message once and never internal notes.
+  Each `context()` lookup is also posted as Fin's `fin_data_connector` tool
+  call with its result (`record_lookups=False` turns that off).
 - `ItemsAdapterBase.get_context_pack()` reads a named pack with the owner
   bound from `auth`.
 

@@ -421,7 +421,10 @@ customer = FinAdapter.customer_id(conversation)  # map to your verified user, th
 await adapter.push_conversation(conversation, auth=customer_auth)
 ```
 
-The Intercom conversation maps to `intercom-<id>`. Intercom sends the whole
+The Intercom conversation maps to `intercom-<id>`. Each `context()` call is
+saved there as Fin's tool call (`fin_data_connector`) with its result, so the
+conversation keeps what Fin looked up as well as what it said
+(`record_lookups=False` turns that off). Intercom sends the whole
 conversation on every webhook, so the adapter posts only parts it has not
 posted before; pass `store=` to keep that record in your database across
 workers. Internal notes are never posted. Bind `auth` and pack `params` from

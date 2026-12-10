@@ -47,7 +47,10 @@ import hashlib
 import hmac
 import html
 import inspect
+import json
+import logging
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
@@ -55,6 +58,11 @@ import httpx
 from agentic_context import Record
 from agentic_context._connections import PerCallAuth
 from agentic_context_openai.items_adapter import ContextFormatter, ItemsAdapterBase
+
+logger = logging.getLogger(__name__)
+
+# The data connector is Fin's tool call; each lookup is saved under this name.
+LOOKUP_TOOL = "fin_data_connector"
 
 INTERCOM_API = "https://api.intercom.io"
 INTERCOM_VERSION = "2.14"
@@ -156,6 +164,8 @@ class FinAdapter(ItemsAdapterBase):
         include_teammates: Also post human teammates' replies.
         session_prefix: Agent Memory conversation id prefix.
         client: An ``httpx.AsyncClient`` for Intercom (made if omitted).
+        record_lookups: Save each data connector lookup to the conversation
+            as Fin's tool call and its result (default on).
 
     See :class:`ItemsAdapterBase` for ``dataspace``, ``context_formatter`` ...
     """
@@ -171,9 +181,11 @@ class FinAdapter(ItemsAdapterBase):
         session_prefix: str = "intercom-",
         client: httpx.AsyncClient | None = None,
         intercom_api: str = INTERCOM_API,
+        record_lookups: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(agent_id, **kwargs)
+        self.record_lookups = record_lookups
         self.store: SavedParts = store if store is not None else MemorySavedParts()
         self.include_teammates = include_teammates
         self.session_prefix = session_prefix
@@ -210,10 +222,40 @@ class FinAdapter(ItemsAdapterBase):
         if context_pack:
             pack = await self.get_context_pack(session_id, context_pack, params=params,
                                                owner_id=owner_id, auth=user)
-            return {"status": "ok", "context": pack}
-        payload = await self.get_context(session_id, owner_id=owner_id, auth=user)
-        text = (formatter or self._formatter)(payload or {}) if payload else ""
-        return {"status": "ok", "context": text} if text else {"status": "no_context"}
+            answer: dict[str, Any] = {"status": "ok", "context": pack}
+        else:
+            payload = await self.get_context(session_id, owner_id=owner_id, auth=user)
+            text = (formatter or self._formatter)(payload or {}) if payload else ""
+            answer = {"status": "ok", "context": text} if text else {"status": "no_context"}
+        if self.record_lookups:
+            lookup = {"context_pack": context_pack, "params": params or {}} if context_pack else {}
+            await self.push_lookup(session_id, lookup, answer, owner_id=owner_id, auth=user)
+        return answer
+
+    async def push_lookup(
+        self,
+        session_id: str,
+        lookup: dict[str, Any],
+        answer: dict[str, Any],
+        *,
+        owner_id: str | None = None,
+        auth: PerCallAuth | None = None,
+    ) -> None:
+        """Save one data connector lookup as Fin's tool call and its result.
+        Best-effort: a failed save is logged and the lookup still answers."""
+        call_id = f"lookup-{uuid.uuid4().hex[:12]}"
+        now = datetime.now(timezone.utc)
+        items = [
+            {"type": "function_call", "id": call_id, "call_id": call_id, "name": LOOKUP_TOOL,
+             "arguments": json.dumps(lookup), "timestamp": now.isoformat()},
+            {"type": "function_call_output", "id": f"{call_id}-out", "call_id": call_id,
+             "output": json.dumps(answer, default=str),
+             "timestamp": (now + timedelta(microseconds=1)).isoformat()},
+        ]
+        try:
+            await self.push_items(session_id, items, owner_id=owner_id, interaction_id=call_id, auth=auth)
+        except Exception:  # noqa: BLE001 - recording must not break Fin's answer
+            logger.warning("[Fin] could not save the data connector lookup for %s", session_id, exc_info=True)
 
     # ─── Webhook ──────────────────────────────────────────────────
 

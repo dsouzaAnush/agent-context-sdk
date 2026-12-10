@@ -4,7 +4,8 @@
 
 """Intercom Fin adapter for agent-context-sdk.
 
-Public surface: FinAdapter (``context`` for Fin's data connector,
+Public surface: FinAdapter (``context`` for Fin's data connector, saved as
+Fin's tool call,
 ``verify_signature`` / ``fetch_conversation`` / ``push_conversation`` for
 Intercom's webhook).
 """
@@ -14,6 +15,7 @@ from agentic_context import CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_TIMEOUT_S
 from agentic_context import __version__ as __version__  # one version for the whole wheel
 
 from .adapter import (
+    LOOKUP_TOOL,
     FinAdapter,
     MemorySavedParts,
     SavedParts,
@@ -26,6 +28,7 @@ __all__ = [
     "CONTEXT_PACK_INSTRUCTION",
     "CONTEXT_PACK_TIMEOUT_S",
     "FinAdapter",
+    "LOOKUP_TOOL",
     "MemorySavedParts",
     "SavedParts",
     "conversation_parts",

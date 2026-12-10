@@ -72,6 +72,35 @@ async def test_context_pack_binds_owner_from_auth(mock_async_clients) -> None:
     assert call.kwargs["params"] == {"order_id": "A1"}
 
 
+async def test_each_lookup_is_saved_as_fins_tool_call(mock_async_clients) -> None:
+    mock_async_clients["retrieval"].get_context.return_value = CONTEXT
+    pack = {"contextPackId": "Order_and_Delivery", "entries": [{"order": "A1"}]}
+    mock_async_clients["retrieval"].get_context_pack = AsyncMock(return_value=pack)
+    adapter = FinAdapter("bot")
+    auth = ctx_auth("cust-42", aid="bot")
+    await adapter.context(215467, auth=auth)
+    await adapter.context(215467, auth=auth, context_pack="Order_and_Delivery", params={"order_id": "A1"})
+    await adapter.close()
+    entries = _entries(mock_async_clients)
+    assert [e["type"] for e in entries] == ["tool_call", "tool_result", "tool_call", "tool_result"]
+    assert all(e["category"] == "Trace" for e in entries)
+    assert "fin_data_connector" in json.dumps(entries[0]["variable"])
+    assert "Orders oat milk weekly" in json.dumps(entries[1]["variable"])
+    assert "Order_and_Delivery" in json.dumps(entries[2]["variable"]) and "A1" in json.dumps(entries[3]["variable"])
+
+
+async def test_lookup_recording_is_optional_and_never_breaks_the_answer(mock_async_clients) -> None:
+    mock_async_clients["retrieval"].get_context.return_value = CONTEXT
+    quiet = FinAdapter("bot", record_lookups=False)
+    assert (await quiet.context(1, auth=ctx_auth("cust-42", aid="bot")))["status"] == "ok"
+    assert _entries(mock_async_clients) == []
+    mock_async_clients["ingestion"].add_entries.side_effect = RuntimeError("Beacon down")
+    loud = FinAdapter("bot")
+    assert (await loud.context(2, auth=ctx_auth("cust-42", aid="bot")))["status"] == "ok"
+    await quiet.close()
+    await loud.close()
+
+
 async def test_repeated_webhooks_post_each_message_once(mock_async_clients) -> None:
     adapter = FinAdapter("bot", context_mode="manual")
     auth = ctx_auth("cust-42", aid="bot")
